@@ -1,40 +1,80 @@
 using MemoLite.Core;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media;
-using Windows.System;
 
 namespace MemoLite;
 
-/// <summary>The sidebar library, the 정리 button, and title bar search.</summary>
+/// <summary>
+/// Memos behind the window: tabs are kept and classified as the user pauses typing, memos open
+/// in a reusable preview tab, and categories, trash, and learned words are changed here.
+/// </summary>
 public sealed partial class MainWindow
 {
-    private readonly string libraryDirectory =
+    private string libraryDirectory =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MemoLite", "library");
-    private List<LibraryMemo> libraryMemos = [];
-    private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
-    private readonly DispatcherTimer noticeTimer = new() { Interval = TimeSpan.FromSeconds(6) };
-    private Func<Task>? firstSearchResult;
+    private MemoLibraryData libraryData = new();
+    private bool libraryReady;
+    private readonly SemaphoreSlim libraryGate = new(1, 1);
+    private readonly Dictionary<EditorDocument, KeptState> keptStates = [];
+    private sealed record KeptState(string Text, string Title, string? Path);
+
+    private static readonly TimeSpan keepDelay = TimeSpan.FromSeconds(1);
+    private TimeSpan keepRetryDelay = TimeSpan.FromSeconds(5);
+    private readonly DispatcherTimer keepTimer = new() { Interval = keepDelay };
+    private bool keepFailureShown;
+    private bool keepRunning;
+    private DateTime? lastKept;
 
     private void InitializeLibrary()
     {
-        searchTimer.Tick += (_, _) => { searchTimer.Stop(); RenderSidebar(); };
-        noticeTimer.Tick += (_, _) => { noticeTimer.Stop(); SidebarNotice.Visibility = Visibility.Collapsed; };
-        TitleBarSearchBox.TextChanged += (_, _) => { searchTimer.Stop(); searchTimer.Start(); };
-        TitleBarSearchBox.KeyDown += OnSearchKeyDown;
-        OrganizeButton.Click += async (_, _) => await RunAsync(OrganizeAsync);
-        Tabs.TabItemsChanged += (_, _) => ScheduleSearchRefresh();
-        Root.ActualThemeChanged += (_, _) => RenderSidebar();
-        Closed += (_, _) => { searchTimer.Stop(); noticeTimer.Stop(); };
-        RenderSidebar();
+        keepTimer.Tick += async (_, _) => { keepTimer.Stop(); await KeepNowAsync(); };
+        Closed += (_, _) => keepTimer.Stop();
+        InitializeSidebar();
     }
 
-    private bool searchActive;
+    // ── Keeping tabs in the library ─────────────────────────────────────
 
-    /// <summary>Re-runs an active search after tab text, titles, or the tab set change.</summary>
+    private async Task LoadLibraryAsync()
+    {
+        try
+        {
+            libraryData = await MemoStore.LoadAsync(libraryDirectory);
+            libraryReady = true;
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            libraryReady = false;
+            ShowNotice("메모 보관함 기록을 읽지 못했어요. 기록 파일은 그대로 두었고, 이번 실행에서는 자동 보관을 멈춥니다.");
+        }
+        foreach (var doc in documents.Values)
+            if (doc.State.LibraryId is { } id && libraryData.Memos.FirstOrDefault(memo => memo.Id == id) is { IsDeleted: false } memo &&
+                memo.Body == doc.State.Text)
+                keptStates[doc] = new KeptState(doc.State.Text, MemoStore.Title(doc.State.DisplayName), doc.State.Path);
+        if (libraryReady && libraryData.Memos.Any(Organizer.NeedsOrganizing))
+        {
+            // Memos from an earlier version, or kept while the app was closing, are classified quietly.
+            try { await LibraryUpdateAsync(data => Organizer.AutoClassify(data, null, DateTime.UtcNow)); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { }
+        }
+        RefreshMemoViews();
+        ScheduleKeep();
+    }
+
+    private void OnDocumentEdited(EditorDocument doc)
+    {
+        ScheduleKeep();
+        ScheduleSearchRefresh();
+    }
+
+    private void ScheduleKeep()
+    {
+        if (!libraryReady) return;
+        keepTimer.Stop();
+        keepTimer.Interval = keepDelay;
+        keepTimer.Start();
+        UpdateMemoStatus();
+    }
+
     private void ScheduleSearchRefresh()
     {
         if (!searchActive) return;
@@ -45,90 +85,284 @@ public sealed partial class MainWindow
     private IEnumerable<EditorDocument> OrderedDocuments() =>
         Tabs.TabItems.OfType<TabViewItem>().Select(tab => documents.GetValueOrDefault(tab)).OfType<EditorDocument>();
 
-    private async Task LoadLibraryAsync()
+    private bool NeedsKeep(EditorDocument doc)
     {
-        try { libraryMemos = await MemoLibrary.LoadAsync(libraryDirectory); }
-        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
-        {
-            libraryMemos = [];
-            ShowNotice("정리된 메모 기록을 읽지 못했어요. 기록 파일은 그대로 두었어요.");
-        }
-        RenderSidebar();
+        if (doc.State.LibraryId is null) return !string.IsNullOrWhiteSpace(doc.State.Text);
+        return !keptStates.TryGetValue(doc, out var kept) || kept.Text != doc.State.Text ||
+               kept.Title != MemoStore.Title(doc.State.DisplayName) || kept.Path != doc.State.Path;
     }
 
-    private void FocusSearch()
+    /// <summary>
+    /// Runs one library change under this window's gate and the cross-window file lock.
+    /// <paramref name="change"/> runs on a worker thread and must not touch the window.
+    /// </summary>
+    private async Task<T> LibraryUpdateAsync<T>(Func<MemoLibraryData, T> change)
     {
-        TitleBarSearchBox.Focus(FocusState.Keyboard);
-        TitleBarSearchBox.SelectAll();
+        await libraryGate.WaitAsync();
+        try { return await GatedUpdateAsync(change); }
+        finally { libraryGate.Release(); }
     }
 
-    private async void OnSearchKeyDown(object sender, KeyRoutedEventArgs e)
+    private async Task<T> GatedUpdateAsync<T>(Func<MemoLibraryData, T> change)
     {
-        if (e.Key == VirtualKey.Escape)
+        var (result, snapshot) = await MemoStore.UpdateAsync(libraryDirectory, data => (change(data), Copy(data)));
+        libraryData = snapshot;
+        return result;
+    }
+
+    private static MemoLibraryData Copy(MemoLibraryData data) => new()
+    {
+        Memos = [.. data.Memos],
+        Rules = data.Rules.ToDictionary(pair => pair.Key, pair => new Dictionary<string, int>(pair.Value))
+    };
+
+    private List<(EditorDocument Doc, MemoDraft Draft)> PendingDrafts(IEnumerable<EditorDocument>? only = null) =>
+        (only ?? OrderedDocuments()).Where(doc => documents.ContainsKey(doc.Tab) && NeedsKeep(doc))
+            .Select(doc => (doc, new MemoDraft(doc.State.LibraryId, doc.State.DisplayName, doc.State.Text, doc.State.Path)))
+            .ToList();
+
+    private void ApplyKept(List<(EditorDocument Doc, MemoDraft Draft)> pending, List<string> ids)
+    {
+        for (int i = 0; i < pending.Count; i++)
         {
-            e.Handled = true;
-            TitleBarSearchBox.Text = "";
-            Active?.Editor.Focus(FocusState.Keyboard);
-        }
-        else if (e.Key == VirtualKey.Enter)
-        {
-            e.Handled = true;
-            if (searchTimer.IsEnabled) { searchTimer.Stop(); RenderSidebar(); }
-            if (firstSearchResult is { } open) await RunAsync(open);
+            if (ids[i].Length == 0) continue;
+            var (doc, draft) = pending[i];
+            // Recovery must know the link too, or it would keep the same draft a second time.
+            if (doc.State.LibraryId != ids[i]) ScheduleSessionSave();
+            doc.State.MarkKeptInLibrary(ids[i], draft.Text);
+            keptStates[doc] = new KeptState(draft.Text, MemoStore.Title(draft.Title), draft.SourcePath);
+            if (documents.ContainsKey(doc.Tab)) UpdateHeader(doc);
         }
     }
 
-    private async Task OrganizeAsync()
+    /// <summary>
+    /// Writes changed tabs to the library and classifies those memos in the same step.
+    /// Failures leave the tab text and its save prompt untouched.
+    /// </summary>
+    private async Task KeepNowAsync(IEnumerable<EditorDocument>? only = null)
     {
-        var targets = OrderedDocuments().Where(doc => !string.IsNullOrWhiteSpace(doc.State.Text)).ToList();
-        if (targets.Count == 0)
+        if (!libraryReady) return;
+        List<CategoryChange> changes;
+        // Drafts are captured inside the gate: an earlier save may just have given a tab its memo id.
+        await libraryGate.WaitAsync();
+        try
         {
-            ShowNotice("정리할 내용이 있는 탭이 없어요.");
+            foreach (var doc in (only ?? documents.Values).Where(doc => documents.ContainsKey(doc.Tab)).ToList())
+            {
+                doc.State.Text = TextFiles.Normalize(doc.Editor.Text);
+                PinIfEdited(doc);
+            }
+            var pending = PendingDrafts(only);
+            if (pending.Count == 0)
+            {
+                if (only is null) keepFailureShown = false;
+                return;
+            }
+            keepRunning = true;
+            UpdateMemoStatus();
+            List<string> ids;
+            (ids, changes) = await GatedUpdateAsync(data =>
+            {
+                var now = DateTime.UtcNow;
+                var kept = MemoStore.Keep(data, pending.Select(item => item.Draft).ToList(), now);
+                return (kept, Organizer.AutoClassify(data, kept.Where(id => id.Length > 0).ToHashSet(), now));
+            });
+            ApplyKept(pending, ids);
+            lastKept = DateTime.Now;
+            keepFailureShown = false;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            if (!keepFailureShown) ShowNotice("메모를 보관함에 저장하지 못했어요. 탭의 내용은 그대로 있으니 잠시 후 다시 시도합니다.");
+            keepFailureShown = true;
+            keepTimer.Stop();
+            keepTimer.Interval = keepRetryDelay;
+            keepTimer.Start();
             return;
         }
-        var drafts = targets.Select(doc => new MemoDraft(doc.State.LibraryId, doc.State.DisplayName, doc.State.Text, doc.State.Path)).ToList();
-        var (result, memos) = await MemoLibrary.UpdateAsync(libraryDirectory, memos =>
-            (MemoLibrary.Organize(memos, drafts, DateTime.UtcNow), memos.ToList()));
-        for (int i = 0; i < targets.Count; i++)
-        {
-            if (result.AssignedIds[i].Length == 0) continue;
-            targets[i].State.MarkKeptInLibrary(result.AssignedIds[i], drafts[i].Text);
-            UpdateHeader(targets[i]);
-        }
-        libraryMemos = memos;
-        ShowNotice($"탭 {targets.Count}개를 정리했어요 · " + string.Join(", ", result.Counts.Select(pair => $"{pair.Key} {pair.Value}")));
-        RenderSidebar();
-        ScheduleSessionSave();
+        finally { keepRunning = false; libraryGate.Release(); UpdateMemoStatus(); }
+        // The first category only fills the tab badge; a later change is announced with undo.
+        if (changes.LastOrDefault(change => change.From != Classifier.Unsorted) is { } moved) AnnounceChange(moved);
+        RefreshMemoViews();
     }
 
-    private async Task OpenLibraryMemoAsync(LibraryMemo memo, string[]? terms = null)
+    private void AnnounceChange(CategoryChange change)
+    {
+        freshMemoId = change.Id;
+        string reason = change.Reason.Count > 0 ? $" · 근거: {string.Join(", ", change.Reason)}" : "";
+        ShowToast($"{change.From} → {change.To}(으)로 분류했어요{reason}", change.To,
+            () => SetCategoryAsync(change.Id, change.From));
+    }
+
+    /// <summary>Redraws everything that shows memos: list, rail, tab badges, and the status bar.</summary>
+    private void RefreshMemoViews()
+    {
+        foreach (var doc in documents.Values) UpdateHeader(doc);
+        RenderSidebar();
+        UpdateMemoStatus();
+    }
+
+    /// <summary>A kept untitled memo whose text was erased goes to the trash when its tab closes.</summary>
+    private async Task TrashIfEmptiedAsync(EditorDocument doc)
+    {
+        if (!libraryReady || doc.State.Path is not null || doc.State.LibraryId is not { } id || !string.IsNullOrWhiteSpace(doc.State.Text)) return;
+        try { await LibraryUpdateAsync(data => MemoStore.Trash(data, id, DateTime.UtcNow)); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { }
+        RenderSidebar();
+    }
+
+    // ── Categories ──────────────────────────────────────────────────────
+
+    /// <summary>The user's choice: fixed against automatic classification, and its title words are learned.</summary>
+    private async Task SetCategoryAsync(string memoId, string category)
+    {
+        await KeepNowAsync();
+        if (await LibraryUpdateAsync(data => Organizer.SetCategory(data, memoId, category, DateTime.UtcNow)))
+            ShowToast($"{category}(으)로 고정했어요. 제목 단어를 다음 분류에 반영해요.", category);
+        RefreshMemoViews();
+    }
+
+    private void FillCategoryMenu(IList<MenuFlyoutItemBase> items, MemoRecord? memo)
+    {
+        items.Clear();
+        foreach (string category in Classifier.AllCategories)
+        {
+            var item = new RadioMenuFlyoutItem
+            {
+                Text = category, GroupName = "category", IsChecked = memo?.Category == category, IsEnabled = memo is not null,
+                Icon = new FontIcon { Glyph = CategoryLetter(category), FontFamily = new("Malgun Gothic"), FontSize = 13,
+                    FontWeight = Microsoft.UI.Text.FontWeights.Bold, Foreground = CategoryBrush(category) }
+            };
+            if (memo is not null) item.Click += async (_, _) => await RunAsync(() => SetCategoryAsync(memo.Id, category));
+            items.Add(item);
+        }
+    }
+
+    private MemoRecord? MemoOf(EditorDocument doc) => doc.State.LibraryId is { } id ? FindMemo(id) : null;
+
+    private MemoRecord? FindMemo(string id) => libraryData.Memos.FirstOrDefault(memo => memo.Id == id && !memo.IsDeleted);
+
+    private static string SourceLabel(MemoRecord memo) => memo.CategorySource == CategorySource.Manual ? "직접 지정" : "자동 분류";
+
+    /// <summary>F-007: the category and the clues behind it, next to the open memo.</summary>
+    private string TabToolTip(EditorDocument doc, string title, MemoRecord? memo)
+    {
+        var lines = new List<string> { title };
+        if (memo is { OrganizedUtc: not null })
+        {
+            lines.Add($"{memo.Category} · {SourceLabel(memo)}");
+            if (memo.CategorySource != CategorySource.Manual && memo.Reason.Count > 0) lines.Add("근거: " + string.Join(", ", memo.Reason));
+        }
+        if (doc.State.Path is { } path) lines.Add(path);
+        if (doc.Preview) lines.Add("미리보기 · 두 번 누르거나 고치면 고정돼요");
+        return string.Join("\n", lines);
+    }
+
+    private MenuFlyout CreateTabMenu(EditorDocument doc)
+    {
+        var flyout = new MenuFlyout();
+        flyout.Opening += (_, _) =>
+        {
+            flyout.Items.Clear();
+            var move = new MenuFlyoutSubItem { Text = "분류 변경", Icon = new SymbolIcon(Symbol.Tag), IsEnabled = MemoOf(doc) is not null };
+            FillCategoryMenu(move.Items, MemoOf(doc));
+            flyout.Items.Add(move);
+            if (doc.Preview)
+            {
+                var pin = new MenuFlyoutItem { Text = "탭 고정", Icon = new SymbolIcon(Symbol.Pin) };
+                pin.Click += (_, _) => Pin(doc);
+                flyout.Items.Add(pin);
+            }
+            flyout.Items.Add(new MenuFlyoutSeparator());
+            flyout.Items.Add(MenuItem("탭 닫기", "Ctrl+W", async () => { if (documents.ContainsKey(doc.Tab)) await CloseDocumentAsync(doc); }));
+        };
+        return flyout;
+    }
+
+    // ── Preview tab ─────────────────────────────────────────────────────
+
+    private void Pin(EditorDocument doc)
+    {
+        if (!doc.Preview) return;
+        doc.Preview = false;
+        UpdateHeader(doc);
+    }
+
+    private void PinIfEdited(EditorDocument doc)
+    {
+        if (doc.Preview && doc.State.Text != doc.OpenedText) Pin(doc);
+    }
+
+    /// <summary>
+    /// Opens a document where an untouched preview tab, or the untouched blank tab, already is.
+    /// Only an unedited tab is ever replaced, so nothing the user typed can be lost.
+    /// </summary>
+    private EditorDocument OpenInPlace(bool preview, Func<int?, EditorDocument> create)
+    {
+        var replaced = (preview ? documents.Values.FirstOrDefault(doc => doc.Preview && !doc.State.IsDirty &&
+            TextFiles.Normalize(doc.Editor.Text) == doc.OpenedText) : null) ?? ReplaceableBlank();
+        int? index = replaced is null ? null : Tabs.TabItems.IndexOf(replaced.Tab);
+        var opened = create(index);
+        if (replaced is not null) RemoveDocument(replaced);
+        return opened;
+    }
+
+    // ── Opening, trash ──────────────────────────────────────────────────
+
+    private async Task OpenMemoAsync(MemoRecord memo, string[]? terms = null, bool pin = false)
     {
         var doc = documents.Values.FirstOrDefault(open => open.State.LibraryId == memo.Id);
         string? path = memo.SourcePath;
         bool useFile = doc is null && path is not null && File.Exists(path);
-        if (useFile && terms is { Length: > 0 })
+        // A tab that has the file open for another memo stays linked to that memo.
+        if (useFile && documents.Values.Any(open => DocumentState.SamePath(open.State.Path, path) && open.State.LibraryId is not null)) useFile = false;
+        string? keptText = null;
+        if (useFile)
         {
-            // A search hit came from the archived text. Open the file only if it still contains the hit.
             try
             {
                 var file = await TextFiles.ReadAsync(path!);
-                useFile = MemoSearch.Match(Path.GetFileName(path!), TextFiles.Normalize(file.Text), terms) is not null;
+                if (TextFiles.Normalize(file.Text) != memo.Body)
+                {
+                    // The memo has text its file does not. Opening the file would replace it at the next keep,
+                    // so the kept text opens as an unsaved change, unless the file was changed afterwards.
+                    if (File.GetLastWriteTimeUtc(path!) <= memo.UpdatedUtc) keptText = memo.Body;
+                    else
+                    {
+                        var choice = await ConfirmAsync("파일 변경 확인",
+                            $"'{memo.Title}'의 파일이 메모를 보관한 뒤에 바뀌었습니다. 어느 내용을 열까요?\n\n파일 내용을 열면 보관된 내용이 파일 내용으로 바뀝니다.",
+                            "보관된 내용", "파일 내용");
+                        if (choice == ContentDialogResult.None) return;
+                        if (choice == ContentDialogResult.Primary) keptText = memo.Body;
+                    }
+                }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { useFile = false; }
         }
         if (useFile)
         {
-            // A memo organized from a file opens the file itself, so it shows the latest saved text.
-            doc = await OpenFileAsync(path!);
-            if (doc is not null) doc.State.LibraryId = memo.Id;
+            // A tab with unsaved text is never a preview that the next click replaces.
+            if (keptText is not null) pin = true;
+            doc = await OpenFileAsync(path!, preview: !pin, keptText);
+            if (doc is null) return;
+            doc.State.LibraryId = memo.Id;
+            if (keptText is not null)
+            {
+                keptStates[doc] = new KeptState(keptText, MemoStore.Title(doc.State.DisplayName), doc.State.Path);
+                ShowNotice("보관된 내용이 파일과 달라서 보관된 내용을 열었어요. Ctrl+S를 누르면 파일에 저장돼요.");
+            }
         }
         else if (doc is null)
         {
-            var blank = ReplaceableBlank();
-            doc = NewDocument(restoredState: DocumentState.FromLibrary(memo.Id, memo.Text));
-            if (blank is not null) RemoveDocument(blank);
+            doc = OpenInPlace(!pin, index => NewDocument(restoredState: DocumentState.FromLibrary(memo.Id, memo.Body), index: index, preview: !pin));
+            keptStates[doc] = new KeptState(doc.State.Text, MemoStore.Title(doc.State.DisplayName), null);
         }
-        if (doc is not null) ShowDocument(doc, terms);
+        if (doc is not null)
+        {
+            if (pin) Pin(doc);
+            UpdateHeader(doc);
+            ShowDocument(doc, terms);
+        }
         ScheduleSessionSave();
     }
 
@@ -149,178 +383,80 @@ public sealed partial class MainWindow
         });
     }
 
-    private async Task RemoveLibraryMemoAsync(LibraryMemo memo)
+    private async Task TrashMemoAsync(MemoRecord memo)
     {
-        if (await ConfirmAsync("정리된 메모에서 제거", $"'{memo.Title}'을(를) 정리된 메모에서 제거할까요?\n열려 있는 탭과 원본 파일은 그대로 남습니다.", "제거")
-            != ContentDialogResult.Primary) return;
-        libraryMemos = await MemoLibrary.UpdateAsync(libraryDirectory, memos => { MemoLibrary.Remove(memos, memo.Id); return memos.ToList(); });
-        foreach (var doc in documents.Values.Where(doc => doc.State.LibraryId == memo.Id))
-        {
-            doc.State.ForgetLibrary();
-            UpdateHeader(doc);
-        }
+        // Close the tab first so its latest text is kept; a file tab may still ask to save the file.
+        if (documents.Values.FirstOrDefault(doc => doc.State.LibraryId == memo.Id) is { } open && !await CloseDocumentAsync(open)) return;
+        await LibraryUpdateAsync(data => MemoStore.Trash(data, memo.Id, DateTime.UtcNow));
+        ShowNotice($"'{memo.Title}'을(를) 휴지통으로 옮겼어요. 휴지통에서 복원할 수 있어요.");
         RenderSidebar();
-        ScheduleSessionSave();
     }
 
-    private void ShowNotice(string message)
+    private async Task RestoreMemoAsync(MemoRecord memo)
     {
-        SidebarNotice.Text = message;
-        SidebarNotice.Visibility = Visibility.Visible;
-        noticeTimer.Stop();
-        noticeTimer.Start();
+        await LibraryUpdateAsync(data => MemoStore.Restore(data, memo.Id));
+        ShowNotice($"'{memo.Title}'을(를) 복원했어요.");
+        RenderSidebar();
     }
 
-    private void RenderSidebar()
+    private async Task PurgeMemoAsync(MemoRecord memo)
     {
-        SidebarList.Children.Clear();
-        firstSearchResult = null;
-        string[] terms = MemoSearch.Terms(TitleBarSearchBox.Text);
-        searchActive = terms.Length > 0;
-        if (searchActive) RenderSearch(terms);
-        else { RenderLibrary(); firstSearchResult = null; }
+        if (await ConfirmAsync("영구 삭제", $"'{memo.Title}'을(를) 영구 삭제할까요?\n이 작업은 되돌릴 수 없습니다.", "영구 삭제")
+            != ContentDialogResult.Primary) return;
+        if (!await LibraryUpdateAsync(data => MemoStore.Purge(data, memo.Id)))
+            ShowNotice("이미 복원되었거나 삭제된 메모라서 지우지 않았어요.");
+        RenderSidebar();
     }
 
-    private void RenderLibrary()
+    private async Task ShowLearnedRulesAsync()
     {
-        SidebarTitle.Text = "정리된 메모";
-        SidebarIcon.Symbol = Symbol.AllApps;
-        SidebarCount.Text = libraryMemos.Count > 0 ? $"{libraryMemos.Count:N0}개" : "";
-        if (libraryMemos.Count == 0)
+        if (libraryReady)
         {
-            ShowEmpty("정리한 메모가\n여기에 모여요", "탭에 메모를 쓰고 정리 버튼을 누르면\n주제별로 모아 드려요.");
-            return;
+            await libraryGate.WaitAsync();
+            try { libraryData = await MemoStore.LoadAsync(libraryDirectory); }
+            finally { libraryGate.Release(); }
         }
-        foreach (var group in libraryMemos.GroupBy(memo => memo.Category)
-                     .OrderBy(group => MemoClassifier.Order(group.Key)).ThenBy(group => group.Key, StringComparer.Ordinal))
+        var list = new StackPanel { Spacing = 4, MinWidth = 320 };
+        void Empty() => list.Children.Add(new TextBlock
         {
-            AddSection(group.Key, group.Count());
-            foreach (var memo in group.OrderByDescending(memo => memo.UpdatedUtc))
-                AddItem(memo.Title, MemoSearch.Preview(memo.Title, memo.Text), memo.UpdatedUtc.ToLocalTime().ToString("M월 d일"),
-                    () => OpenLibraryMemoAsync(memo), LibraryMenu(memo));
-        }
-        ShowList();
-    }
-
-    private void RenderSearch(string[] terms)
-    {
-        SidebarTitle.Text = "검색 결과";
-        SidebarIcon.Symbol = Symbol.Find;
-        var tabHits = OrderedDocuments()
-            .Select(doc => (Doc: doc, Match: MemoSearch.Match(doc.State.DisplayName, doc.State.Text, terms)))
-            .Where(hit => hit.Match is not null).OrderByDescending(hit => hit.Match!.InTitle).ToList();
-        // A memo already open in a tab (linked, or its file reopened) is listed once, under 열린 탭.
-        var openIds = documents.Values.Select(doc => doc.State.LibraryId).OfType<string>().ToHashSet();
-        var openPaths = documents.Values.Select(doc => doc.State.Path).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var memoHits = libraryMemos
-            .Where(memo => !openIds.Contains(memo.Id) && (memo.SourcePath is null || !openPaths.Contains(memo.SourcePath)))
-            .Select(memo => (Memo: memo, Match: MemoSearch.Match(memo.Title, memo.Text, terms)))
-            .Where(hit => hit.Match is not null)
-            .OrderByDescending(hit => hit.Match!.InTitle).ThenByDescending(hit => hit.Memo.UpdatedUtc).ToList();
-        int total = tabHits.Count + memoHits.Count;
-        SidebarCount.Text = total > 0 ? $"{total:N0}개" : "";
-        if (total == 0)
-        {
-            ShowEmpty("검색 결과가 없어요", $"'{string.Join(' ', terms)}'와 일치하는\n탭이나 정리된 메모가 없어요.");
-            return;
-        }
-        void AddTabHits()
-        {
-            if (tabHits.Count == 0) return;
-            AddSection("열린 탭", tabHits.Count);
-            foreach (var (doc, match) in tabHits)
-                AddItem(doc.State.DisplayName, match!.Snippet, "", () => { ShowDocument(doc, terms); return Task.CompletedTask; });
-        }
-        void AddMemoHits()
-        {
-            if (memoHits.Count == 0) return;
-            AddSection("정리된 메모", memoHits.Count);
-            foreach (var (memo, match) in memoHits)
-                AddItem(memo.Title, match!.Snippet, memo.Category, () => OpenLibraryMemoAsync(memo, terms), LibraryMenu(memo));
-        }
-        // Title hits rank first across both groups; the first item added is the Enter target.
-        bool memosFirst = memoHits.Any(hit => hit.Match!.InTitle) && !tabHits.Any(hit => hit.Match!.InTitle);
-        if (memosFirst) { AddMemoHits(); AddTabHits(); }
-        else { AddTabHits(); AddMemoHits(); }
-        ShowList();
-    }
-
-    private MenuFlyout LibraryMenu(LibraryMemo memo)
-    {
-        var menu = new MenuFlyout();
-        var open = new MenuFlyoutItem { Text = "열기", Icon = new SymbolIcon(Symbol.OpenFile) };
-        open.Click += async (_, _) => await RunAsync(() => OpenLibraryMemoAsync(memo));
-        var remove = new MenuFlyoutItem { Text = "정리된 메모에서 제거", Icon = new SymbolIcon(Symbol.Delete) };
-        remove.Click += async (_, _) => await RunAsync(() => RemoveLibraryMemoAsync(memo));
-        menu.Items.Add(open);
-        menu.Items.Add(remove);
-        return menu;
-    }
-
-    private void ShowEmpty(string title, string description)
-    {
-        SidebarEmptyTitle.Text = title;
-        SidebarEmptyDescription.Text = description;
-        SidebarEmptyState.Visibility = Visibility.Visible;
-        SidebarScroller.Visibility = Visibility.Collapsed;
-    }
-
-    private void ShowList()
-    {
-        SidebarEmptyState.Visibility = Visibility.Collapsed;
-        SidebarScroller.Visibility = Visibility.Visible;
-    }
-
-    private static Brush ThemeBrush(string key) => (Brush)Application.Current.Resources[key];
-
-    private void AddSection(string name, int count)
-    {
-        var header = new TextBlock
-        {
-            Text = $"{name} · {count:N0}", FontSize = 12, FontWeight = FontWeights.SemiBold,
-            Foreground = ThemeBrush("ShellSecondaryTextBrush"),
-            Margin = new Thickness(12, SidebarList.Children.Count == 0 ? 4 : 16, 12, 4)
-        };
-        AutomationProperties.SetHeadingLevel(header, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
-        SidebarList.Children.Add(header);
-    }
-
-    private void AddItem(string title, string detail, string meta, Func<Task> open, MenuFlyout? menu = null)
-    {
-        var heading = new Grid { ColumnSpacing = 8 };
-        heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        heading.Children.Add(new TextBlock
-        {
-            Text = title, FontSize = 13, FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap
+            Text = "아직 학습한 규칙이 없어요.\n메모의 분류를 직접 바꾸면 그 제목의 단어를 학습해서 다음 정리에 반영해요.",
+            TextWrapping = TextWrapping.Wrap
         });
-        if (meta.Length > 0)
+        foreach (var (word, weights) in libraryData.Rules.OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
-            var metaText = new TextBlock { Text = meta, FontSize = 11, VerticalAlignment = VerticalAlignment.Center,
-                Foreground = ThemeBrush("ShellSecondaryTextBrush") };
-            Grid.SetColumn(metaText, 1);
-            heading.Children.Add(metaText);
-        }
-        var content = new StackPanel { Spacing = 2 };
-        content.Children.Add(heading);
-        if (detail.Length > 0)
-            content.Children.Add(new TextBlock
+            var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.Children.Add(new TextBlock
             {
-                Text = detail, FontSize = 12, Foreground = ThemeBrush("ShellSecondaryTextBrush"),
-                TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap
+                Text = $"'{word}' → " + string.Join(", ", weights.OrderByDescending(pair => pair.Value).Select(pair => $"{pair.Key} ×{pair.Value}")),
+                VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap
             });
-        var button = new Button
+            var remove = new Button { Content = "지우기", Padding = new Thickness(8, 2, 8, 2) };
+            remove.Click += async (_, _) =>
+            {
+                try
+                {
+                    await LibraryUpdateAsync(data => LearnedRules.Forget(data.Rules, word));
+                    list.Children.Remove(row);
+                    if (list.Children.Count == 0) Empty();
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { }
+            };
+            Grid.SetColumn(remove, 1);
+            row.Children.Add(remove);
+            list.Children.Add(row);
+        }
+        if (list.Children.Count == 0) Empty();
+        dialogOpen = true;
+        try
         {
-            Content = content, Padding = new Thickness(12, 8, 12, 8), CornerRadius = new CornerRadius(8),
-            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0),
-            ContextFlyout = menu
-        };
-        AutomationProperties.SetName(button, string.IsNullOrEmpty(detail) ? title : $"{title}, {detail}");
-        ToolTipService.SetToolTip(button, title);
-        button.Click += async (_, _) => await RunAsync(open);
-        firstSearchResult ??= open;
-        SidebarList.Children.Add(button);
+            await new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot, Title = "학습된 분류 규칙", CloseButtonText = "닫기",
+                Content = new ScrollViewer { Content = list, MaxHeight = 360 }
+            }.ShowAsync();
+        }
+        finally { dialogOpen = false; }
     }
 }

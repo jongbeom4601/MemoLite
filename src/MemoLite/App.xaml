@@ -8,51 +8,82 @@
             </ResourceDictionary.MergedDictionaries>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="ShellSurfaceBrush" Color="#ECECEC" />
+                    <SolidColorBrush x:Key="ListSurfaceBrush" Color="#F6F6F6" />
                     <SolidColorBrush x:Key="EditorSurfaceBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="SidebarSurfaceBrush" Color="#EDF3FC" />
-                    <SolidColorBrush x:Key="ShellStrokeBrush" Color="#E4E7EC" />
-                    <SolidColorBrush x:Key="ShellSecondaryTextBrush" Color="#78818E" />
-                    <SolidColorBrush x:Key="ShellAccentBrush" Color="#396BBA" />
-                    <SolidColorBrush x:Key="ShellSelectedBrush" Color="#E8EFFA" />
-                    <SolidColorBrush x:Key="ShellMutedFillBrush" Color="#F1F4F8" />
+                    <SolidColorBrush x:Key="ShellStrokeBrush" Color="#D4D4D4" />
+                    <SolidColorBrush x:Key="ShellSecondaryTextBrush" Color="#4B5563" />
+                    <SolidColorBrush x:Key="ShellIconBrush" Color="#374151" />
+                    <SolidColorBrush x:Key="ShellFaintTextBrush" Color="#8A8A8A" />
+                    <SolidColorBrush x:Key="ShellAccentBrush" Color="#1D4ED8" />
+                    <SolidColorBrush x:Key="ShellHighlightBrush" Color="#DBEAFE" />
+                    <SolidColorBrush x:Key="ShellSelectedBrush" Color="#DCDCDC" />
+                    <SolidColorBrush x:Key="ListSelectedBrush" Color="#E3E3E3" />
+                    <SolidColorBrush x:Key="ShellMutedFillBrush" Color="#EBEBEB" />
+                    <SolidColorBrush x:Key="ShellTodayBrush" Color="#A3A3A3" />
+                    <SolidColorBrush x:Key="ShellBadgeBrush" Color="#6B6B6B" />
+                    <SolidColorBrush x:Key="TabViewBackground" Color="#ECECEC" />
+                    <SolidColorBrush x:Key="TabViewItemHeaderBackgroundSelected" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TabViewBorderBrush" Color="#D4D4D4" />
+                    <SolidColorBrush x:Key="TabViewSelectedItemBorderBrush" Color="#D4D4D4" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="EditorSurfaceBrush" Color="#25272D" />
-                    <SolidColorBrush x:Key="SidebarSurfaceBrush" Color="#222A38" />
-                    <SolidColorBrush x:Key="ShellStrokeBrush" Color="#393D46" />
-                    <SolidColorBrush x:Key="ShellSecondaryTextBrush" Color="#9DA5B3" />
-                    <SolidColorBrush x:Key="ShellAccentBrush" Color="#A2C2FF" />
-                    <SolidColorBrush x:Key="ShellSelectedBrush" Color="#303E58" />
-                    <SolidColorBrush x:Key="ShellMutedFillBrush" Color="#2D313A" />
+                    <SolidColorBrush x:Key="ShellSurfaceBrush" Color="#202020" />
+                    <SolidColorBrush x:Key="ListSurfaceBrush" Color="#282828" />
+                    <SolidColorBrush x:Key="EditorSurfaceBrush" Color="#1E1E1E" />
+                    <SolidColorBrush x:Key="ShellStrokeBrush" Color="#3D3D3D" />
+                    <SolidColorBrush x:Key="ShellSecondaryTextBrush" Color="#B4B4B4" />
+                    <SolidColorBrush x:Key="ShellIconBrush" Color="#D0D0D0" />
+                    <SolidColorBrush x:Key="ShellFaintTextBrush" Color="#8C8C8C" />
+                    <SolidColorBrush x:Key="ShellAccentBrush" Color="#8AB4FF" />
+                    <SolidColorBrush x:Key="ShellHighlightBrush" Color="#24406B" />
+                    <SolidColorBrush x:Key="ShellSelectedBrush" Color="#3A3A3A" />
+                    <SolidColorBrush x:Key="ListSelectedBrush" Color="#3A3A3A" />
+                    <SolidColorBrush x:Key="ShellMutedFillBrush" Color="#333333" />
+                    <SolidColorBrush x:Key="ShellTodayBrush" Color="#7A7A7A" />
+                    <SolidColorBrush x:Key="ShellBadgeBrush" Color="#8A8A8A" />
+                    <SolidColorBrush x:Key="TabViewBackground" Color="#202020" />
+                    <SolidColorBrush x:Key="TabViewItemHeaderBackgroundSelected" Color="#1E1E1E" />
+                    <SolidColorBrush x:Key="TabViewBorderBrush" Color="#3D3D3D" />
+                    <SolidColorBrush x:Key="TabViewSelectedItemBorderBrush" Color="#3D3D3D" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
-            <Style x:Key="SidebarRowStyle" TargetType="Button">
-                <Setter Property="Height" Value="36" />
-                <Setter Property="Padding" Value="12,0" />
-                <Setter Property="CornerRadius" Value="8" />
-                <Setter Property="BorderThickness" Value="0" />
+            <!-- The tab strip is the right part of the 40 px title bar; multiples of 4 stay whole pixels at every display scale. -->
+            <x:Double x:Key="TabViewItemMinWidth">0</x:Double>
+            <x:Double x:Key="TabViewItemMaxWidth">176</x:Double>
+            <x:Double x:Key="TabViewItemMinHeight">32</x:Double>
+            <Thickness x:Key="TabViewHeaderPadding">6,8,0,0</Thickness>
+            <Thickness x:Key="TabViewItemHeaderPadding">10,3,4,3</Thickness>
+            <!-- Flat icon button: the rail, the sidebar toggle, and calendar arrows. -->
+            <Style x:Key="FlatButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
                 <Setter Property="Background" Value="Transparent" />
-                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="MinHeight" Value="0" />
+                <Setter Property="CornerRadius" Value="6" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+            </Style>
+            <Style x:Key="CaptionButtonStyle" TargetType="Button" BasedOn="{StaticResource FlatButtonStyle}">
+                <Setter Property="Width" Value="46" />
+                <Setter Property="VerticalAlignment" Value="Stretch" />
+                <Setter Property="CornerRadius" Value="0" />
+                <Setter Property="IsTabStop" Value="False" />
+            </Style>
+            <Style x:Key="MemoRowStyle" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                <Setter Property="Padding" Value="0" />
+                <!-- The drawn box is about 2 smaller than the item on each side, so items overlap to sit close together. -->
+                <Setter Property="Margin" Value="0,-1,0,-1" />
+                <Setter Property="MinHeight" Value="32" />
                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                <Setter Property="FontSize" Value="14" />
-            </Style>
-            <Style x:Key="SidebarSectionStyle" TargetType="TextBlock">
-                <Setter Property="FontSize" Value="11" />
-                <Setter Property="FontWeight" Value="SemiBold" />
-                <Setter Property="Foreground" Value="{ThemeResource ShellSecondaryTextBrush}" />
-                <Setter Property="Margin" Value="12,0,0,8" />
-                <Setter Property="CharacterSpacing" Value="80" />
-            </Style>
-            <Style x:Key="EditorMenuDividerStyle" TargetType="Border">
-                <Setter Property="Height" Value="1" />
-                <Setter Property="VerticalAlignment" Value="Top" />
-                <Setter Property="Background" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
-                <Setter Property="IsHitTestVisible" Value="False" />
+                <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                <Setter Property="CornerRadius" Value="8" />
             </Style>
             <Style x:Key="MemoEditorStyle" TargetType="TextBox">
                 <Setter Property="FontFamily" Value="Malgun Gothic" />
                 <Setter Property="FontSize" Value="16" />
-                <Setter Property="Padding" Value="16,24" />
+                <Setter Property="Padding" Value="40,28" />
                 <Setter Property="BorderThickness" Value="0" />
                 <Setter Property="CornerRadius" Value="0" />
                 <Setter Property="Background" Value="{ThemeResource EditorSurfaceBrush}" />

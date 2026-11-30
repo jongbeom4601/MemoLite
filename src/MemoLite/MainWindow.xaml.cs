@@ -20,21 +20,23 @@ namespace MemoLite;
 
 public sealed partial class MainWindow : Window
 {
-    private const double DocumentTabWidth = 134;
     private const string TabCloseGlyph = "\uE711";
     private sealed record EditorDocument(DocumentState State, TextBox Editor, Grid Surface, TabViewItem Tab,
-        TextBlock Caption, Ellipse ModifiedIndicator)
+        TextBlock Caption, Ellipse ModifiedIndicator, Border Badge)
     {
+        // Documents are dictionary keys while their properties change, so each is equal only to itself.
+        public bool Equals(EditorDocument? other) => ReferenceEquals(this, other);
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
+        /// <summary>Opened from the list by one click: shown in italics and reused until it is edited or pinned.</summary>
+        public bool Preview { get; set; }
+        public string OpenedText { get; init; } = "";
         public Button? CloseButton { get; set; }
         public bool PointerOver { get; set; }
     }
     private readonly Dictionary<TabViewItem, EditorDocument> documents = [];
-    private readonly MenuBar menu = new() { Height = 32, MinHeight = 32, Padding = new Thickness(8, 0, 8, 0) };
-    private Grid? menuOwner;
-    private readonly Dictionary<string, MenuFlyoutItem> editItems = [];
     private readonly DispatcherTimer statusTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
-    private ToggleMenuFlyoutItem wrapItem = null!;
-    private ToggleMenuFlyoutItem statusItem = null!;
+    private readonly ToggleMenuFlyoutItem wrapItem = new() { Text = "자동 줄 바꿈", IsChecked = true };
+    private readonly ToggleMenuFlyoutItem statusItem = new() { Text = "상태 표시줄", IsChecked = true };
     private int zoom = 100;
     private bool wordWrap = true;
     private bool busy;
@@ -47,47 +49,31 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1280, 820));
+        SetTitleBar(TabDragRegion);
+        InitializeCaption();
+        // AppWindow sizes are physical pixels; the layout is drawn for 1280 x 820 at any display scale.
+        double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(
+            Math.Min((int)(1280 * scale), area.Width), Math.Min((int)(820 * scale), area.Height)));
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
-            presenter.PreferredMinimumWidth = 800;
-            presenter.PreferredMinimumHeight = 500;
+            presenter.PreferredMinimumWidth = (int)(800 * scale);
+            presenter.PreferredMinimumHeight = (int)(500 * scale);
         }
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
-        BuildMenus();
         AddShortcuts();
         InitializeLibrary();
         statusTimer.Tick += (_, _) => { statusTimer.Stop(); Refresh(); };
         sessionTimer.Tick += OnSessionTimer;
         Tabs.TabItemsChanged += (_, _) => ScheduleSessionSave();
         Tabs.Loaded += OnTabsLoaded;
-        Tabs.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnTabWheel), true);
+        InitializeTabStrip();
         Root.PreviewKeyDown += OnEditorKeys;
-        WorkspaceGrid.SizeChanged += (_, _) => AlignTitleBarSearch();
-        TitleBarContentHost.SizeChanged += (_, _) => AlignTitleBarSearch();
-        TitleBarContentHost.Loaded += (_, _) => AlignTitleBarSearch();
         Root.Loaded += OnLoaded;
         AppWindow.Closing += OnWindowClosing;
         Closed += (_, _) => { statusTimer.Stop(); sessionTimer.Stop(); sessionFile?.Dispose(); };
         NewDocument();
-    }
-
-    private void AlignTitleBarSearch()
-    {
-        if (!TitleBarContentHost.IsLoaded || WorkspaceGrid.ActualWidth <= 0) return;
-
-        double gap = WorkspaceGrid.ColumnSpacing;
-        int columns = WorkspaceGrid.ColumnDefinitions.Count;
-        double columnWidth = (WorkspaceGrid.ActualWidth - (columns - 1) * gap) / columns;
-        double searchLeft = WorkspaceGrid.Margin.Left + 2 * (columnWidth + gap);
-        double contentLeft = TitleBarContentHost.TransformToVisual(Root).TransformPoint(new Point()).X;
-        double inset = Math.Max(0, searchLeft - contentLeft);
-        double available = TitleBarContentHost.ActualWidth - inset - WorkspaceGrid.Margin.Right;
-        double searchWidth = 7 * columnWidth + 6 * gap;
-
-        TitleBarSearchHost.Margin = new Thickness(inset, 0, WorkspaceGrid.Margin.Right, 0);
-        TitleBarSearchHost.Width = Math.Max(0, Math.Min(searchWidth, available));
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -104,6 +90,16 @@ public sealed partial class MainWindow : Window
         if (args.Length == 2 && args[0] == "--profile-tabs")
         {
             await RunTabProfileAsync(args[1]);
+            return;
+        }
+        if (args.Length == 2 && args[0] == "--screenshots")
+        {
+            await RunScreenshotsAsync(args[1]);
+            return;
+        }
+        if (args.Length == 2 && args[0] == "--library-test")
+        {
+            await RunLibraryTestsAsync(args[1]);
             return;
         }
         if (args.Length == 2 && args[0] == "--smoke-test")
@@ -126,44 +122,34 @@ public sealed partial class MainWindow : Window
         });
     }
 
-    private void BuildMenus()
+    /// <summary>The menu bar is gone; commands without a place of their own live under 설정.</summary>
+    private MenuFlyout BuildSettingsMenu()
     {
-        var file = new MenuBarItem { Title = "파일", AccessKey = "F" };
-        file.Items.Add(MenuItem("새 파일", "Ctrl+N", () => { NewDocument(); return Task.CompletedTask; }, Symbol.Add));
-        file.Items.Add(MenuItem("열기…", "Ctrl+O", OpenDialogAsync, Symbol.OpenFile));
-        file.Items.Add(new MenuFlyoutSeparator());
-        file.Items.Add(MenuItem("저장", "Ctrl+S", async () => { if (Active is { } doc) await SaveAsync(doc); }, Symbol.Save));
-        file.Items.Add(MenuItem("다른 이름으로 저장…", "Ctrl+Shift+S", async () => { if (Active is { } doc) await SaveAsync(doc, true); }));
-        file.Items.Add(new MenuFlyoutSeparator());
-        file.Items.Add(MenuItem("탭 닫기", "Ctrl+W", async () => { if (Active is { } doc) await CloseDocumentAsync(doc); }));
-        file.Items.Add(MenuItem("끝내기", "Alt+F4", () =>
-        {
-            DispatcherQueue.TryEnqueue(async () => await RequestCloseAsync());
-            return Task.CompletedTask;
-        }));
-        var edit = new MenuBarItem { Title = "편집", AccessKey = "E" };
-        AddEditItems(edit.Items, editItems);
-        edit.PointerEntered += (_, _) => { if (Active is { } doc) UpdateEditItems(editItems, doc, includeClipboard: true); };
-        edit.GotFocus += (_, _) => { if (Active is { } doc) UpdateEditItems(editItems, doc, includeClipboard: true); };
-        var view = new MenuBarItem { Title = "보기", AccessKey = "V" };
-        wrapItem = new ToggleMenuFlyoutItem { Text = "자동 줄 바꿈", IsChecked = true };
+        var menu = new MenuFlyout();
+        menu.Items.Add(MenuItem("txt 파일 열기…", "Ctrl+O", OpenDialogAsync, Symbol.OpenFile));
+        menu.Items.Add(MenuItem("파일로 저장", "Ctrl+S", async () => { if (Active is { } doc) await SaveAsync(doc); }, Symbol.Save));
+        menu.Items.Add(MenuItem("다른 이름으로 저장…", "Ctrl+Shift+S", async () => { if (Active is { } doc) await SaveAsync(doc, true); }));
+        menu.Items.Add(new MenuFlyoutSeparator());
         wrapItem.Click += (_, _) => SetWrap(wrapItem.IsChecked);
-        view.Items.Add(wrapItem);
-        view.Items.Add(new MenuFlyoutSeparator());
-        view.Items.Add(MenuItem("확대", "Ctrl++", () => { ChangeZoom(10); return Task.CompletedTask; }, Symbol.ZoomIn));
-        view.Items.Add(MenuItem("축소", "Ctrl+-", () => { ChangeZoom(-10); return Task.CompletedTask; }, Symbol.ZoomOut));
-        view.Items.Add(MenuItem("기본 배율", "Ctrl+0", () => { zoom = 100; ChangeZoom(0); return Task.CompletedTask; }));
-        view.Items.Add(new MenuFlyoutSeparator());
-        statusItem = new ToggleMenuFlyoutItem { Text = "상태 표시줄", IsChecked = true };
         statusItem.Click += (_, _) =>
         {
             StatusBar.Visibility = statusItem.IsChecked ? Visibility.Visible : Visibility.Collapsed;
             ScheduleSessionSave();
         };
-        view.Items.Add(statusItem);
-        menu.Items.Add(file); menu.Items.Add(edit); menu.Items.Add(view);
-        foreach (var item in menu.Items) item.Margin = new Thickness(4, 0, 4, 0);
-        AutomationProperties.SetName(menu, "메모장 메뉴");
+        menu.Items.Add(wrapItem);
+        menu.Items.Add(statusItem);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(MenuItem("확대", "Ctrl++", () => { ChangeZoom(10); return Task.CompletedTask; }, Symbol.ZoomIn));
+        menu.Items.Add(MenuItem("축소", "Ctrl+-", () => { ChangeZoom(-10); return Task.CompletedTask; }, Symbol.ZoomOut));
+        menu.Items.Add(MenuItem("기본 배율", "Ctrl+0", () => { zoom = 100; ChangeZoom(0); return Task.CompletedTask; }));
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(MenuItem("학습된 분류 규칙…", "", ShowLearnedRulesAsync, Symbol.Library));
+        menu.Items.Add(MenuItem("끝내기", "Alt+F4", () =>
+        {
+            DispatcherQueue.TryEnqueue(async () => await RequestCloseAsync());
+            return Task.CompletedTask;
+        }));
+        return menu;
     }
 
     private MenuFlyoutItem MenuItem(string text, string shortcut, Func<Task> action, Symbol? icon = null)
@@ -234,11 +220,24 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private EditorDocument NewDocument(string? path = null, TextFile? loaded = null, DocumentState? restoredState = null)
+    // The focused and hovered surfaces match the normal one in the current theme.
+    private static void AddEditorSurfaces(TextBox editor)
+    {
+        foreach (string theme in new[] { "Light", "Default" })
+        {
+            var surface = ((ResourceDictionary)Application.Current.Resources.ThemeDictionaries[theme])["EditorSurfaceBrush"];
+            editor.Resources.ThemeDictionaries[theme] = new ResourceDictionary
+            { ["TextControlBackgroundFocused"] = surface, ["TextControlBackgroundPointerOver"] = surface };
+        }
+    }
+
+    private EditorDocument NewDocument(string? path = null, TextFile? loaded = null, DocumentState? restoredState = null,
+        int? index = null, bool preview = false, string? keptText = null)
     {
         using var timing = MeasureOperation("Tab.create");
         var state = restoredState ?? new DocumentState(path is null ? DocumentState.UntitledName : Path.GetFileName(path));
         if (path is not null && loaded is not null) state.Load(path, loaded);
+        if (keptText is not null) state.Text = keptText;
         var editor = new TextBox
         {
             Style = (Style)Application.Current.Resources["MemoEditorStyle"], AcceptsReturn = true,
@@ -253,26 +252,30 @@ public sealed partial class MainWindow : Window
         editor.Resources["TextControlBorderBrushPointerOver"] = new SolidColorBrush(Colors.Transparent);
         editor.Resources["TextControlBorderBrushFocused"] = new SolidColorBrush(Colors.Transparent);
         editor.Resources["TextControlBorderThicknessFocused"] = new Thickness(0);
-        editor.Resources["TextControlBackgroundFocused"] = Application.Current.Resources["EditorSurfaceBrush"];
-        editor.Resources["TextControlBackgroundPointerOver"] = Application.Current.Resources["EditorSurfaceBrush"];
+        AddEditorSurfaces(editor);
         AutomationProperties.SetName(editor, "메모 편집 영역");
         AutomationProperties.SetAutomationId(editor, "MemoEditor");
         var surface = new Grid();
-        surface.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        surface.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        Grid.SetRow(editor, 1); surface.Children.Add(editor);
-        var menuDivider = new Border { Style = (Style)Application.Current.Resources["EditorMenuDividerStyle"] };
-        Grid.SetRow(menuDivider, 1); surface.Children.Add(menuDivider);
-        var caption = new TextBlock { Width = DocumentTabWidth - 76, TextTrimming = TextTrimming.CharacterEllipsis,
+        surface.Children.Add(editor);
+        // TabView makes the selected header semibold; titles keep one weight.
+        var caption = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
             TextWrapping = TextWrapping.NoWrap, VerticalAlignment = VerticalAlignment.Center };
+        var badge = CategoryBadge(null, 18);
+        var header = new Grid { ColumnSpacing = 8 };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.Children.Add(badge);
+        Grid.SetColumn(caption, 1); header.Children.Add(caption);
         var modified = new Ellipse { Width = 6, Height = 6,
             VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
-            Fill = (Brush)Application.Current.Resources["ShellSecondaryTextBrush"],
+            Fill = ThemeBrush("ShellSecondaryTextBrush"),
             IsHitTestVisible = false };
-        var tab = new TabViewItem { Header = caption, Content = surface, IsClosable = true,
-            MinWidth = DocumentTabWidth, MaxWidth = DocumentTabWidth,
-            IconSource = new SymbolIconSource { Symbol = Symbol.Document } };
-        var doc = new EditorDocument(state, editor, surface, tab, caption, modified);
+        var tab = new TabViewItem { Header = header, Content = surface, IsClosable = true,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var doc = new EditorDocument(state, editor, surface, tab, caption, modified, badge)
+        { Preview = preview, OpenedText = state.Text };
+        tab.ContextFlyout = CreateTabMenu(doc);
+        tab.DoubleTapped += (_, _) => Pin(doc);
         tab.Loaded += (_, _) => AttachTabCloseIndicator(doc);
         tab.PointerEntered += (_, _) => SetTabPointerOver(doc, true);
         tab.PointerExited += (_, e) =>
@@ -283,7 +286,7 @@ public sealed partial class MainWindow : Window
         };
         tab.Unloaded += (_, _) => SetTabPointerOver(doc, false);
         tab.ActualThemeChanged += (_, _) =>
-            modified.Fill = (Brush)Application.Current.Resources["ShellSecondaryTextBrush"];
+            modified.Fill = ThemeBrush("ShellSecondaryTextBrush");
         TraceTabAppearance(doc);
         documents.Add(tab, doc);
         editor.ContextFlyout = CreateEditorContextMenu(doc);
@@ -296,7 +299,8 @@ public sealed partial class MainWindow : Window
         editor.TextChanged += (_, _) =>
         {
             state.Text = TextFiles.Normalize(editor.Text);
-            UpdateHeader(doc); ScheduleStatus(); ScheduleSessionSave(); ScheduleSearchRefresh();
+            PinIfEdited(doc);
+            UpdateHeader(doc); ScheduleStatus(); ScheduleSessionSave(); OnDocumentEdited(doc);
         };
         editor.SelectionChanged += (_, _) => { ScheduleStatus(); ScheduleSessionSave(); };
         editor.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
@@ -306,7 +310,9 @@ public sealed partial class MainWindow : Window
             if (delta != 0) ChangeZoom(delta > 0 ? 10 : -10);
             e.Handled = true;
         }), true);
-        Tabs.TabItems.Add(tab); Tabs.SelectedItem = tab;
+        if (index is { } position && position <= Tabs.TabItems.Count) Tabs.TabItems.Insert(position, tab);
+        else Tabs.TabItems.Add(tab);
+        Tabs.SelectedItem = tab;
         UpdateHeader(doc);
         ScheduleSessionSave();
         return doc;
@@ -330,8 +336,15 @@ public sealed partial class MainWindow : Window
         // The native strip delays new headers with AddDelete/Entrance/Content
         // transitions. Show additions immediately; retain drag reorder motion.
         var strip = Descendants<ListViewBase>(Tabs).FirstOrDefault(list => list.Name == "TabListView");
-        if (strip is not null)
-            strip.ItemContainerTransitions = new TransitionCollection { new ReorderThemeTransition() };
+        if (strip is null) return;
+        strip.ItemContainerTransitions = new TransitionCollection { new ReorderThemeTransition() };
+        // Tabs always fit, but TabView may ask for scroll arrows between two layouts; give them no space.
+        foreach (var arrow in Descendants<FrameworkElement>(strip).Where(element => element.Name is "ScrollDecreaseButtonContainer" or "ScrollIncreaseButtonContainer"))
+        {
+            arrow.MaxWidth = 0;
+            arrow.Margin = new Thickness(0);
+            if (arrow is Border border) border.Padding = new Thickness(0);
+        }
     }
 
     private async void OnTabClose(TabView sender, TabViewTabCloseRequestedEventArgs args)
@@ -342,15 +355,6 @@ public sealed partial class MainWindow : Window
     private void OnTabSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (Active is not { } doc) return;
-        // Parent can be null while WinUI unloads an inactive tab. Track the owning
-        // collection explicitly so the shared menu never has two logical parents.
-        if (menuOwner != doc.Surface)
-        {
-            menuOwner?.Children.Remove(menu);
-            doc.Surface.Children.Add(menu);
-            menuOwner = doc.Surface;
-            Grid.SetRow(menu, 0);
-        }
         ScheduleSessionSave();
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -366,8 +370,13 @@ public sealed partial class MainWindow : Window
         string title = doc.State.DisplayName;
         if (doc.Caption.Text != title) doc.Caption.Text = title;
         UpdateTabCloseIndicator(doc);
-        AutomationProperties.SetName(doc.Tab, doc.State.IsDirty ? $"{title}, 수정됨" : title);
-        ToolTipService.SetToolTip(doc.Tab, doc.State.Path ?? title);
+        if (doc.Tab.MaxWidth <= MaximumTabWidth) FitTab(doc, doc.Tab.MaxWidth);
+        doc.Caption.FontStyle = doc.Preview ? Windows.UI.Text.FontStyle.Italic : Windows.UI.Text.FontStyle.Normal;
+        var memo = MemoOf(doc);
+        PaintBadge(doc.Badge, memo is { OrganizedUtc: not null } ? memo.Category : null);
+        string category = memo is { OrganizedUtc: not null } ? memo.Category : "분류 전";
+        AutomationProperties.SetName(doc.Tab, $"{title}, {category}{(doc.State.IsDirty ? ", 수정됨" : "")}{(doc.Preview ? ", 미리보기" : "")}");
+        ToolTipService.SetToolTip(doc.Tab, TabToolTip(doc, title, memo));
         if (Active == doc) Title = $"{(doc.State.IsDirty ? "*" : "")}{title} — MemoLite";
     }
 
@@ -407,9 +416,9 @@ public sealed partial class MainWindow : Window
         int count = doc.State.Text.EnumerateRunes().Count();
         string selected = doc.Editor.SelectionLength > 0 ? $"  ·  {TextFiles.Normalize(doc.Editor.SelectedText).EnumerateRunes().Count():N0}자 선택" : "";
         PositionStatus.Text = $"줄 {line:N0}, 열 {column:N0}  ·  {count:N0}자{selected}";
-        FormatStatus.Text = $"{TextFiles.NewlineLabel(doc.State.Newline)}    {TextFiles.EncodingLabel(doc.State.Encoding)}";
         ZoomStatus.Text = $"{zoom}%";
-        UpdateEditItems(editItems, doc); UpdateHeader(doc);
+        UpdateHeader(doc);
+        UpdateMemoStatus();
     }
 
     private void UpdateEditItems(Dictionary<string, MenuFlyoutItem> items, EditorDocument doc, bool includeClipboard = false)
@@ -457,21 +466,6 @@ public sealed partial class MainWindow : Window
     private ScrollViewer? TabScroller() => Descendants<ListViewBase>(Tabs)
         .SelectMany(Descendants<ScrollViewer>).FirstOrDefault();
 
-    private void OnTabWheel(object sender, PointerRoutedEventArgs e)
-    {
-        var scroll = TabScroller();
-        if (scroll is null) return;
-        var bounds = scroll.TransformToVisual(Tabs).TransformBounds(new Rect(0, 0, scroll.ActualWidth, scroll.ActualHeight));
-        var point = e.GetCurrentPoint(Tabs);
-        if (point.Position.Y < bounds.Top || point.Position.Y > bounds.Bottom) return;
-        if (scroll.ScrollableWidth > 0)
-        {
-            double target = scroll.HorizontalOffset - point.Properties.MouseWheelDelta / 120.0 * 80;
-            scroll.ChangeView(Math.Clamp(target, 0, scroll.ScrollableWidth), null, null, true);
-        }
-        e.Handled = true;
-    }
-
     private async Task OpenDialogAsync()
     {
         var picker = new FileOpenPicker(AppWindow.Id)
@@ -483,12 +477,12 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// The active tab if opening a document may replace it: untitled, empty, and unmodified.
-    /// An emptied library draft is still modified and keeps its undo history, so it is never replaced.
+    /// An emptied library draft keeps its undo history and goes to the trash when closed, so it is never replaced.
     /// </summary>
     private EditorDocument? ReplaceableBlank() =>
-        Active is { State: { Path: null, Text.Length: 0, IsDirty: false } } blank ? blank : null;
+        Active is { State: { Path: null, LibraryId: null, Text.Length: 0, IsDirty: false } } blank ? blank : null;
 
-    private async Task<EditorDocument?> OpenFileAsync(string path)
+    private async Task<EditorDocument?> OpenFileAsync(string path, bool preview = false, string? keptText = null)
     {
         path = Path.GetFullPath(path);
         var existing = documents.Values.FirstOrDefault(d => DocumentState.SamePath(d.State.Path, path));
@@ -496,10 +490,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var loaded = await TextFiles.ReadAsync(path);
-            var blank = ReplaceableBlank();
-            var doc = NewDocument(path, loaded);
-            if (blank is not null) RemoveDocument(blank);
-            return doc;
+            return OpenInPlace(preview, index => NewDocument(path, loaded, index: index, preview: preview, keptText: keptText));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -556,8 +547,11 @@ public sealed partial class MainWindow : Window
                 digest = await TextFiles.WriteAsync(path, content, encoding, doc.State.Newline);
             }
             doc.State.MarkSaved(path, content, digest, encoding);
+            Pin(doc);
             UpdateHeader(doc); Refresh();
             ScheduleSessionSave();
+            // The library keeps the new path and title even if nothing else is typed.
+            await KeepNowAsync([doc]);
             return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
@@ -582,7 +576,10 @@ public sealed partial class MainWindow : Window
 
     private async Task<bool> CloseDocumentAsync(EditorDocument doc)
     {
+        // An untitled memo is kept in the library, so it closes without a save prompt.
+        await KeepNowAsync([doc]);
         if (!await ConfirmCloseAsync(doc)) return false;
+        await TrashIfEmptiedAsync(doc);
         // Commit the removal before changing the UI: a failed checkpoint must
         // neither lose a tab nor bring a discarded draft back on the next run.
         bool wasBusy = busy;
@@ -591,21 +588,23 @@ public sealed partial class MainWindow : Window
         try
         {
             if (sessionFile is not null) await PersistSessionAsync(excluded: doc);
+            int index = Tabs.TabItems.IndexOf(doc.Tab);
+            double width = doc.Tab.MaxWidth;
             RemoveDocument(doc);
             if (documents.Count == 0) NewDocument();
+            else AnimateTabClose(index, width);
             return true;
         }
         finally { busy = wasBusy; ScheduleSessionSave(); }
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint window);
+
     private void RemoveDocument(EditorDocument doc)
     {
         documents.Remove(doc.Tab); Tabs.TabItems.Remove(doc.Tab);
-        if (menuOwner == doc.Surface)
-        {
-            doc.Surface.Children.Remove(menu);
-            menuOwner = null;
-        }
+        keptStates.Remove(doc);
         doc.Tab.Content = null;
     }
 
@@ -625,6 +624,7 @@ public sealed partial class MainWindow : Window
         sessionTimer.Stop();
         try
         {
+            await KeepNowAsync();
             var snapshot = CaptureSession();
             Tabs.IsEnabled = false;
             foreach (var doc in documents.Values) doc.Editor.IsReadOnly = true;

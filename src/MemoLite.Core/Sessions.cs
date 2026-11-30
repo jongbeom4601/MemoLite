@@ -9,7 +9,8 @@ public sealed record SessionDocument(
 public sealed record SessionSnapshot(
     // NextUntitledNumber is retained for compatibility with existing recovery files.
     List<SessionDocument> Documents, int SelectedIndex = 0, int NextUntitledNumber = 1,
-    bool WordWrap = true, int Zoom = 100, bool ShowStatusBar = true, int Version = 1);
+    bool WordWrap = true, int Zoom = 100, bool ShowStatusBar = true, int Version = 1, bool SidebarCollapsed = false,
+    double SidebarWidth = 288);
 
 /// <summary>Owns one window's recovery file. Live windows never share a file.</summary>
 public sealed class SessionFile : IDisposable

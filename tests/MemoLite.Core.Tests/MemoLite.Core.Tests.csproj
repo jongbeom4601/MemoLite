@@ -6,4 +6,5 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="..\..\src\MemoLite.Core\MemoLite.Core.csproj" /></ItemGroup>
+  <ItemGroup><None Include="data\**" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
 </Project>

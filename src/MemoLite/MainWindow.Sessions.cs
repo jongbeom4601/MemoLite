@@ -37,6 +37,8 @@ public sealed partial class MainWindow
         wrapItem.IsChecked = wordWrap;
         statusItem.IsChecked = saved.ShowStatusBar;
         StatusBar.Visibility = saved.ShowStatusBar ? Visibility.Visible : Visibility.Collapsed;
+        SetListWidth(saved.SidebarWidth);
+        SetSidebarCollapsed(saved.SidebarCollapsed);
         foreach (var tab in saved.Documents)
         {
             var doc = NewDocument(restoredState: DocumentState.Restore(tab));
@@ -64,7 +66,7 @@ public sealed partial class MainWindow
         }
         int selected = ordered.FindIndex(doc => doc == Active);
         if (selected < 0) selected = Math.Clamp(Tabs.SelectedIndex, 0, Math.Max(0, ordered.Count - 1));
-        return new SessionSnapshot(saved, selected, WordWrap: wordWrap, Zoom: zoom, ShowStatusBar: statusItem.IsChecked);
+        return new SessionSnapshot(saved, selected, WordWrap: wordWrap, Zoom: zoom, ShowStatusBar: statusItem.IsChecked, SidebarCollapsed: sidebarCollapsed, SidebarWidth: listWidth);
     }
 
     private Task PersistSessionAsync(EditorDocument? excluded = null) =>

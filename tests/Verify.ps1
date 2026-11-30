@@ -16,6 +16,14 @@ try {
     $memoReportText = Get-Content -LiteralPath $memoReport -Encoding utf8
     $memoReportText | Write-Output
     if ($memoReportText -match '^FAIL' -or -not ($memoReportText -match '^SUCCESS')) { throw 'WinUI verification failed.' }
+    # Library flow in the real window, against a temporary library folder.
+    $memoLibraryReport = Join-Path $memoReportFolder ('library-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $memoLibraryProcess = Start-Process -FilePath $memoExecutable -ArgumentList '--library-test',('"' + $memoLibraryReport + '"') -WorkingDirectory $memoWorkspace -WindowStyle Hidden -PassThru
+    if (-not $memoLibraryProcess.WaitForExit(45000)) { throw 'Library verification timed out.' }
+    if (-not (Test-Path -LiteralPath $memoLibraryReport)) { throw 'Library verification did not produce a report.' }
+    $memoLibraryText = Get-Content -LiteralPath $memoLibraryReport -Encoding utf8
+    $memoLibraryText | Write-Output
+    if ($memoLibraryText -match '^FAIL' -or -not ($memoLibraryText -match '^SUCCESS')) { throw 'Library verification failed.' }
     # A real close followed by a second process verifies recovery independently
     # of the in-memory editor and keeps all fixtures away from the user's tabs.
     $memoSessionReport = Join-Path $memoReportFolder ('session-lifecycle-' + [guid]::NewGuid().ToString('N') + '.txt')
