@@ -374,7 +374,7 @@ public sealed partial class MainWindow : Window
         doc.Caption.FontStyle = doc.Preview ? Windows.UI.Text.FontStyle.Italic : Windows.UI.Text.FontStyle.Normal;
         var memo = MemoOf(doc);
         PaintBadge(doc.Badge, memo is { OrganizedUtc: not null } ? memo.Category : null);
-        string category = memo is { OrganizedUtc: not null } ? memo.Category : "분류 전";
+        string category = memo is { OrganizedUtc: not null } ? LabelText(memo.AllLabels) : "분류 전";
         AutomationProperties.SetName(doc.Tab, $"{title}, {category}{(doc.State.IsDirty ? ", 수정됨" : "")}{(doc.Preview ? ", 미리보기" : "")}");
         ToolTipService.SetToolTip(doc.Tab, TabToolTip(doc, title, memo));
         if (Active == doc) Title = $"{(doc.State.IsDirty ? "*" : "")}{title} — MemoLite";

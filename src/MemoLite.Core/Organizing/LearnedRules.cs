@@ -1,9 +1,9 @@
 namespace MemoLite.Core;
 
 /// <summary>
-/// 정리 module: learns from the user's category corrections. When a memo is moved to a
-/// category, the words of its title gain weight for that category and lose weight for the
-/// category it left, so the next 정리 follows the user's own habits.
+/// 정리 module: learns from the user's label corrections. The words of the memo's title gain
+/// weight for a label the user adds and lose weight for one the user removes, below zero if need
+/// be, so later memos follow the user's own habits.
 /// </summary>
 public static class LearnedRules
 {
@@ -12,15 +12,18 @@ public static class LearnedRules
     // Longest first, so "에서" is removed before "서"-like shorter endings would be considered.
     private static readonly string[] Particles = ["에서", "으로", "은", "는", "이", "가", "을", "를", "에", "의", "로", "와", "과", "도"];
 
-    public static void Learn(Dictionary<string, Dictionary<string, int>> rules, string title, string from, string to)
+    public static void Learn(Dictionary<string, Dictionary<string, int>> rules, string title,
+        IEnumerable<string> added, IEnumerable<string> removed)
     {
+        var changes = added.Select(label => (Label: label, Step: 1)).Concat(removed.Select(label => (Label: label, Step: -1)))
+            .Where(change => Classifier.Categories.Contains(change.Label)).ToList();
         foreach (string word in Words(title))
         {
             if (!rules.TryGetValue(word, out var weights)) rules[word] = weights = [];
-            if (Classifier.Categories.Contains(to)) weights[to] = Math.Min(MaxWeight, weights.GetValueOrDefault(to) + 1);
-            if (from != to && weights.TryGetValue(from, out int old))
+            foreach (var (label, step) in changes)
             {
-                if (old <= 1) weights.Remove(from); else weights[from] = old - 1;
+                int weight = Math.Clamp(weights.GetValueOrDefault(label) + step, -MaxWeight, MaxWeight);
+                if (weight == 0) weights.Remove(label); else weights[label] = weight;
             }
             if (weights.Count == 0) rules.Remove(word);
         }

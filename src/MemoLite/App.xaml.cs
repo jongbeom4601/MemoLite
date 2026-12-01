@@ -5,6 +5,8 @@ namespace MemoLite;
 public partial class App : Application
 {
     private MainWindow? window;
+    // The installer looks for this name and asks the user to close the app first. Any number of windows may hold it.
+    private readonly Mutex running = new(false, "MemoLite.Running");
 
     public App()
     {

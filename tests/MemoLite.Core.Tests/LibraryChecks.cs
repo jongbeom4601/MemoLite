@@ -177,8 +177,58 @@ internal static class LibraryChecks
             var meeting = Classifier.Classify("주간 회의", "참석: 김 팀장\n안건: 배포");
             check(meeting.Category == "회의" && meeting.Reason.Count > 0, "Meeting not found");
             check(Classifier.Classify("점심", "김치찌개").Category == Classifier.Unsorted, "Guessed without clues");
-            check(Classifier.Classify("메모", "회의 일정").Category == Classifier.Unsorted, "Tie was not unsorted");
-            check(Classifier.Classify("오늘", "[ ] 견적서 보내기").Reason.Contains("체크박스"), "Signal reason missing");
+            check(Classifier.Classify("오늘", "[ ] 견적서 보내기").Reason[0].Contains("체크박스"), "Signal reason missing");
+        }));
+        await test("A memo gets every label that fits, and none when nothing does", () => Sync(() =>
+        {
+            var all = Classifier.Classify("주간회의", "주간회의에서 팀장이 결제 장애 원인 정리해 달라고 함");
+            check(all.Labels.ToHashSet().SetEquals(["회의", "할 일", "장애 대응"]) && all.Reason.Count == 3, $"Labels: {string.Join(", ", all.Labels)}");
+            check(Classifier.Classify("목요일 주간회의", "목요일 14:00 2층 회의실").Labels.SequenceEqual(["일정"]), "An appointment was labeled as minutes");
+            check(Classifier.Classify("장애 대응 매뉴얼", "위키 운영팀 메뉴에 있음").Labels.Count == 0, "A reference was labeled");
+            check(Classifier.Classify("생각", "메모를 음성으로 남기면 좋겠다").Labels.Count == 0, "An idea was labeled");
+        }));
+        await test("Labels are stored with the memo and an earlier version's choice still counts", async () =>
+        {
+            string folder = Folder();
+            await MemoStore.UpdateAsync(folder, data =>
+            {
+                MemoStore.Keep(data, [new(null, "회의", "회의 메모", null)], Now);
+                return Organizer.SetLabels(data, data.Memos[0].Id, ["할 일", "회의"], Now);
+            });
+            var memo = (await MemoStore.LoadAsync(folder)).Memos[0];
+            check(memo.AllLabels.SequenceEqual(["회의", "할 일"]) && memo.Has("할 일") && !memo.Has(Classifier.Unsorted), "Labels lost");
+            check((memo with { Category = "일정" }).AllLabels.SequenceEqual(["일정"]), "A category changed by an earlier version was ignored");
+            check((memo with { Category = Classifier.Unsorted }).AllLabels.Count == 0, "Unsorted by an earlier version was ignored");
+            var old = memo with { Category = "아이디어", Labels = null, CategorySource = CategorySource.Auto, OrganizedUtc = Now };
+            check(Organizer.NeedsOrganizing(old) && !Organizer.NeedsOrganizing(old with { CategorySource = CategorySource.Manual }), "Old automatic memos are not relabeled, or manual ones are");
+        });
+        await test("One label changes alone, undo restores the primary one, and unlabeled memos can be fixed", () => Sync(() =>
+        {
+            var data = Data(("메모", "메모 내용입니다"));
+            string id = data.Memos[0].Id;
+            MemoRecord Memo() => data.Memos[0];
+            Organizer.SetLabels(data, id, ["회의", "할 일"], Now);
+            Organizer.SetLabel(data, id, "일정", true, Now);
+            Organizer.SetLabel(data, id, "일정", true, Now);
+            check(Memo().AllLabels.SequenceEqual(["회의", "할 일", "일정"]), "Adding a label changed the others");
+            Organizer.SetLabel(data, id, "회의", false, Now);
+            check(Memo().AllLabels.SequenceEqual(["할 일", "일정"]), "Removing a label changed the others");
+            check(!Organizer.SetLabel(data, id, "없는 분류", true, Now) && !Organizer.SetLabel(data, "없는 메모", "회의", true, Now), "Unknown label or memo accepted");
+            Organizer.SetLabels(data, id, ["회의", "할 일"], Now, keepOrder: true);
+            check(Memo().Category == "회의" && Memo().AllLabels.SequenceEqual(["회의", "할 일"]), "Undo did not restore the primary label");
+            data.Memos[0] = Memo().WithLabels([]) with { CategorySource = CategorySource.None };
+            check(Organizer.SetLabels(data, id, [], Now) && Memo().CategorySource == CategorySource.Manual && !Organizer.NeedsOrganizing(Memo() with { UpdatedUtc = Now.AddDays(1) }),
+                "An unlabeled memo could not be fixed");
+        }));
+        await test("A short memo labeled by an earlier version is judged again", () => Sync(() =>
+        {
+            var data = Data(("업무 개선", "업무 개선"), ("회의", "회의"), ("생각", "생각"));
+            data.Memos[0] = data.Memos[0] with { Category = "아이디어", CategorySource = CategorySource.Auto, OrganizedUtc = Now };
+            data.Memos[2] = data.Memos[2] with { Category = "아이디어", CategorySource = CategorySource.Manual, OrganizedUtc = Now };
+            Organizer.AutoClassify(data, null, Now);
+            check(!data.Memos[0].Has("아이디어") && data.Memos[0].Labels is not null, "A retired automatic label was kept");
+            check(data.Memos[1].OrganizedUtc is null, "A new short memo was classified");
+            check(data.Memos[2].Has("아이디어"), "A chosen retired label was removed");
         }));
         await test("Organize classifies only new or edited automatic memos", () => Sync(() =>
         {
@@ -195,38 +245,45 @@ internal static class LibraryChecks
         {
             var data = Data(("주간 회의", "주간 회의\n안건"), ("오늘 할 일", "[ ] 보고서 제출"), ("약속", "금요일 오후 3시 약속"));
             var run = Organizer.Organize(data, Now.AddHours(1));
-            Organizer.SetCategory(data, data.Memos[1].Id, "아이디어", Now.AddHours(2));
+            Organizer.SetLabels(data, data.Memos[1].Id, ["회의"], Now.AddHours(2));
             MemoStore.Keep(data, [new(data.Memos[2].Id, "약속", "토요일 오후 3시 약속", null)], Now.AddHours(2));
             check(Organizer.Undo(data, run) == 1, "Undo touched changed memos");
             check(data.Memos[0].Category == Classifier.Unsorted && data.Memos[0].OrganizedUtc is null && Organizer.NeedsOrganizing(data.Memos[0]), "Undo incomplete");
-            check(data.Memos[1].Category == "아이디어" && data.Memos[2].Category == "일정", "Undo overwrote later changes");
+            check(data.Memos[1].Category == "회의" && data.Memos[2].Category == "일정", "Undo overwrote later changes");
         }));
         await test("Manual category is kept by later runs", () => Sync(() =>
         {
             var data = Data(("주간 회의", "주간 회의\n안건"));
-            Organizer.SetCategory(data, data.Memos[0].Id, "할 일", Now);
+            Organizer.SetLabels(data, data.Memos[0].Id, ["할 일"], Now);
             MemoStore.Keep(data, [new(data.Memos[0].Id, "주간 회의", "주간 회의\n안건 추가", null)], Now.AddHours(1));
             Organizer.Organize(data, Now.AddHours(2));
             check(data.Memos[0].Category == "할 일" && data.Memos[0].CategorySource == CategorySource.Manual, "Manual choice overwritten");
         }));
         await test("Corrections are learned and applied to the next memo", () => Sync(() =>
         {
-            var data = Data(("주간보고 1", "주간보고 1\n이번 주 진행 상황"), ("주간보고 2", "주간보고 2\n진행 상황"));
+            check(!Classifier.Classify("품의서 3", "품의서 3\n새 모니터").Labels.Contains("할 일"), "Already labeled without learning");
+            var data = Data(("품의서 1", "품의서 1\n모니터 두 대"), ("품의서 2", "품의서 2\n의자"));
             Organizer.Organize(data, Now);
-            foreach (var memo in data.Memos.ToList()) Organizer.SetCategory(data, memo.Id, "회의", Now);
-            check(data.Rules.ContainsKey("주간보고") && data.Rules["주간보고"]["회의"] == 2, "Word not learned");
-            MemoStore.Keep(data, [new(null, "주간보고 3", "주간보고 3\n진행 상황 정리", null)], Now.AddHours(1));
+            foreach (var memo in data.Memos.ToList()) Organizer.SetLabels(data, memo.Id, ["할 일"], Now);
+            check(data.Rules["품의서"]["할 일"] == 2, "Word not learned");
+            MemoStore.Keep(data, [new(null, "품의서 3", "품의서 3\n새 모니터", null)], Now.AddHours(1));
             Organizer.Organize(data, Now.AddHours(2));
             var third = data.Memos[2];
-            check(third.Category == "회의" && third.Reason.Any(reason => reason.Contains("내 규칙")), $"Learned rule unused: {third.Category}");
+            check(third.Category == "할 일" && third.Reason.Any(reason => reason.Contains("내 규칙")), $"Learned rule unused: {third.Category}");
         }));
         await test("Learning strips particles and unlearns the category left behind", () => Sync(() =>
         {
             check(LearnedRules.Words("예산안을 검토 2026 a").SequenceEqual(["예산안", "검토"]), "Word split wrong");
             var rules = new Dictionary<string, Dictionary<string, int>>();
-            LearnedRules.Learn(rules, "예산안 검토", Classifier.Unsorted, "회의");
-            LearnedRules.Learn(rules, "예산안 검토", "회의", "할 일");
-            check(!rules["예산안"].ContainsKey("회의") && rules["예산안"]["할 일"] == 1, "Old category kept its weight");
+            LearnedRules.Learn(rules, "예산안 검토", ["회의"], []);
+            LearnedRules.Learn(rules, "예산안 검토", ["할 일"], ["회의"]);
+            check(!rules["예산안"].ContainsKey("회의") && rules["예산안"]["할 일"] == 1, "Old label kept its weight");
+            LearnedRules.Learn(rules, "예산안 검토", [], ["회의"]);
+            check(rules["예산안"]["회의"] == -1, "A removed label is not learned against");
+            rules.Clear();
+            for (int i = 0; i < 3; i++) LearnedRules.Learn(rules, "주간회의", [], ["회의"]);
+            check(Classifier.Classify("주간회의", "진행 상황 공유").Labels.Contains("회의") &&
+                !Classifier.Classify("주간회의", "진행 상황 공유", rules).Labels.Contains("회의"), "Learned removal has no effect");
         }));
 
         await test("Live classification waits for text and keeps a category until another clearly leads", () => Sync(() =>
@@ -235,19 +292,19 @@ internal static class LibraryChecks
             string id = data.Memos[1].Id;
             var first = Organizer.AutoClassify(data, null, Now);
             check(data.Memos[0].OrganizedUtc is null, "A two-letter memo was classified");
-            check(first.Count == 1 && first[0].From == Classifier.Unsorted && first[0].To == "회의", "First live result wrong");
+            check(first.Count == 1 && first[0].From.Count == 0 && first[0].To.SequenceEqual(["회의"]), "First live result wrong");
             MemoStore.Keep(data, [new(id, "주간 운영회의", "주간 운영회의\n참석: 김 팀장\n안건: 배포\n[ ] 보고서 제출", null)], Now.AddMinutes(1));
-            check(Organizer.AutoClassify(data, [id], Now.AddMinutes(1)).Count == 0 && data.Memos[1].Category == "회의", "One todo line flipped the category");
+            check(Organizer.AutoClassify(data, [id], Now.AddMinutes(1)).Count <= 1 && data.Memos[1].Category == "회의", "One todo line replaced the primary label");
             MemoStore.Keep(data, [new(id, "오늘 할 일", "오늘 할 일\n[ ] 보고서 제출\n[ ] 견적 요청 처리", null)], Now.AddMinutes(2));
             var moved = Organizer.AutoClassify(data, [id], Now.AddMinutes(2));
-            check(moved.Count == 1 && moved[0].From == "회의" && moved[0].To == "할 일", "A clear lead did not change the category");
+            check(moved.Count == 1 && moved[0].From.Contains("회의") && moved[0].To.SequenceEqual(["할 일"]), "Rewritten text kept its old label");
         }));
         await test("Live classification is limited to kept memos and never overrides a manual choice", () => Sync(() =>
         {
             var data = Data(("주간 운영회의", "주간 운영회의\n안건: 배포"), ("오늘 할 일", "오늘 할 일\n[ ] 보고서 제출"));
             Organizer.AutoClassify(data, [data.Memos[1].Id], Now);
             check(data.Memos[0].OrganizedUtc is null && data.Memos[1].Category == "할 일", "Other memos were classified");
-            Organizer.SetCategory(data, data.Memos[0].Id, Classifier.Unsorted, Now);
+            Organizer.SetLabels(data, data.Memos[0].Id, [], Now);
             MemoStore.Keep(data, [new(data.Memos[0].Id, "주간 운영회의", "주간 운영회의\n안건: 배포\n결정: 목요일", null)], Now.AddMinutes(1));
             check(Organizer.AutoClassify(data, null, Now.AddMinutes(1)).Count == 0 && data.Memos[0].Category == Classifier.Unsorted, "A chosen 미분류 was overridden");
         }));
@@ -271,11 +328,11 @@ internal static class LibraryChecks
         await test("Search needs every term, ranks title hits first, and filters by #category", () => Sync(() =>
         {
             var data = Data(("예산 회의", "예산 회의\n결과 공유"), ("메모", "예산 결과 정리"), ("다른 메모", "관계없음"));
-            Organizer.Organize(data, Now);
+            Organizer.SetLabels(data, data.Memos[0].Id, ["할 일", "회의"], Now);
             var hits = MemoSearch.Search(data.Memos, MemoSearch.Parse("예산 결과"));
             check(hits.Count == 2 && hits[0].Memo.Title == "예산 회의", "Ranking wrong");
             var filtered = MemoSearch.Search(data.Memos, MemoSearch.Parse("#회의 예산"));
-            check(filtered.Count == 1 && filtered[0].Memo.Category == "회의", "#category filter failed");
+            check(filtered.Count == 1 && filtered[0].Memo.Has("회의"), "#category filter failed");
             check(MemoSearch.Parse("#할일 보고").Category == "할 일" && MemoSearch.Parse("#없는주제").Terms.Length == 1, "#category parse wrong");
             check(MemoSearch.Search(data.Memos, new SearchQuery([], "회의")).Count == 1, "Category-only listing failed");
             MemoStore.Trash(data, data.Memos[0].Id, Now);
@@ -298,26 +355,51 @@ internal static class LibraryChecks
         }));
 
         // ── 측정: 분류 정확도와 검색 성능 ────────────────────────────────
-        await test("Classification accuracy on labeled office memos is at least 80%", () => Sync(() =>
+        await test("The shipped label model is what its training data produces", () => Sync(() =>
+        {
+            string folder = Path.Combine(AppContext.BaseDirectory, "label-training");
+            check(LabelTrainer.Train(folder).ToJson() == LabelModel.BuiltInJson(), "Run tools/MemoLite.TrainLabels after changing the data or the features");
+            check(LabelModel.BuiltIn.Data.Labels.SequenceEqual(Classifier.Categories), "Model labels differ from the categories");
+            var seen = new HashSet<string>();
+            foreach (string name in new[] { "train", "train-varied", "tune", "test" })
+                foreach (var memo in LabelTrainer.Read(folder, name))
+                {
+                    check(seen.Add(string.Concat((memo.Title + memo.Body).Where(c => !char.IsWhiteSpace(c)))), $"{name} repeats a memo: {memo.Title}");
+                    check(memo.Labels.All(Classifier.Categories.Contains), $"{name} has an unknown label: {memo.Title}");
+                }
+        }));
+        await test("Labels on 60 unseen memos: at least 90% right, 75% found", () => Sync(() =>
+        {
+            var memos = LabelTrainer.Read(Path.Combine(AppContext.BaseDirectory, "label-training"), "test");
+            var report = LabelTrainer.Evaluate(memos, memo => Classifier.Classify(memo.Title, memo.Title + "\n" + memo.Body).Labels);
+            LabelTrainer.Print("최종 검증용 메모", report);
+            check(memos.Count >= 60 && report.Precision >= 0.9 && report.Recall >= 0.75, "Label quality below target");
+        }));
+        await test("The main label of 50 older office memos is at least 80% right", () => Sync(() =>
         {
             string path = Path.Combine(AppContext.BaseDirectory, "data", "labeled-memos.json");
-            var samples = JsonSerializer.Deserialize<List<LabeledMemo>>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+            var samples = JsonSerializer.Deserialize<List<SingleLabelMemo>>(File.ReadAllText(path), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
             int correct = 0;
-            var confusion = new Dictionary<(string Expected, string Actual), int>();
-            var misses = new List<string>();
             foreach (var sample in samples)
             {
-                string actual = Classifier.Classify(sample.Title, sample.Body).Category;
-                if (actual == sample.Expected) correct++; else misses.Add($"{sample.Title}: {sample.Expected} → {actual}");
-                confusion[(sample.Expected, actual)] = confusion.GetValueOrDefault((sample.Expected, actual)) + 1;
+                // These memos have one answer each; ideas are no longer a label.
+                string expected = Classifier.Categories.Contains(sample.Expected) ? sample.Expected : Classifier.Unsorted;
+                var result = Classifier.Classify(sample.Title, sample.Body);
+                if (result.Category == expected) correct++;
+                else Console.WriteLine($"  다른 결과: {sample.Title}: {sample.Expected} → {(result.Labels.Count == 0 ? Classifier.Unsorted : string.Join(", ", result.Labels))}");
             }
-            double accuracy = 100.0 * correct / samples.Count;
-            Console.WriteLine($"  분류 정확도: {correct}/{samples.Count} = {accuracy:F1}%");
-            Console.WriteLine("  혼동표 (행: 정답, 열: 결과) " + string.Join(" | ", Classifier.AllCategories));
-            foreach (string expected in Classifier.AllCategories)
-                Console.WriteLine($"  {expected,-5} " + string.Join(" | ", Classifier.AllCategories.Select(actual => confusion.GetValueOrDefault((expected, actual)).ToString().PadLeft(3))));
-            foreach (string miss in misses) Console.WriteLine("  오분류: " + miss);
-            check(samples.Count >= 50 && accuracy >= 80, $"Accuracy {accuracy:F1}% below 80%");
+            Console.WriteLine($"  기존 메모 50개의 대표 분류: {correct}/{samples.Count} = {100.0 * correct / samples.Count:F1}%");
+            check(samples.Count >= 50 && correct >= samples.Count * 0.8, "Accuracy below 80%");
+        }));
+        await test("Labeling a memo takes under 5 ms", () => Sync(() =>
+        {
+            string body = string.Concat(Enumerable.Repeat("참석: 운영팀\n결제 장애 원인 공유, 금요일 오후 2시 재점검. 보고서 작성해서 제출하기\n", 20));
+            Classifier.Classify("주간회의", body);
+            var watch = Stopwatch.StartNew();
+            for (int i = 0; i < 200; i++) Classifier.Classify("주간회의", body);
+            double each = watch.Elapsed.TotalMilliseconds / 200;
+            Console.WriteLine($"  메모 {body.Length:N0}자 분류: {each:F2} ms");
+            check(each < 5, "Labeling is too slow");
         }));
         await test("Search over 500 memos finishes within 1 second (N-002)", () => Sync(() =>
         {
@@ -337,5 +419,5 @@ internal static class LibraryChecks
         }));
     }
 
-    private sealed record LabeledMemo(string Title, string Body, string Expected);
+    private sealed record SingleLabelMemo(string Title, string Body, string Expected);
 }

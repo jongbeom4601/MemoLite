@@ -1,109 +1,73 @@
-using System.Text.RegularExpressions;
-
 namespace MemoLite.Core;
 
-/// <summary>A category with the words or signals that decided it.</summary>
-public sealed record Classification(string Category, List<string> Reason, int Score);
+/// <summary>The labels that belong on a memo, strongest first, with the clues behind each.</summary>
+public sealed record Classification(List<string> Labels, List<string> Reason)
+{
+    public string Category => Labels.Count > 0 ? Labels[0] : Classifier.Unsorted;
+}
 
 /// <summary>
-/// 정리 module: offline rules for office memos. Keywords count twice in the title, structural
-/// signals (checkboxes, dates, minutes headers) add fixed points, and the user's learned words
-/// add their weight. A weak or tied result stays 미분류 instead of guessing.
+/// 정리 module: puts zero or more labels on a memo. The built-in model scores every label; words learned
+/// from the user's corrections shift the scores. A memo without any label is 미분류.
 /// </summary>
-public static partial class Classifier
+public static class Classifier
 {
     public const string Unsorted = "미분류";
-    public const int MinimumScore = 2;
-    private const int MaxCountPerKeyword = 3;
-    private const int SignalScore = 2;
+    /// <summary>A label already on the memo stays until its score falls this far below the threshold.</summary>
+    public const double StayMargin = 0.5;
+    private const double LearnedTitleWeight = 1.2;
+    private const double LearnedBodyWeight = 0.4;
+    private const double MaxLearned = 4;
 
-    public static IReadOnlyList<string> Categories { get; } = ["회의", "할 일", "일정", "아이디어"];
+    public static IReadOnlyList<string> Categories { get; } = ["회의", "할 일", "일정", "장애 대응"];
     public static IReadOnlyList<string> AllCategories { get; } = [.. Categories, Unsorted];
+    /// <summary>Labels of an earlier version: shown on memos the user put them on, never given automatically.</summary>
+    public static IReadOnlyList<string> Retired { get; } = ["아이디어"];
 
-    private sealed record Rule(string Category, string[] Keywords, (Regex Pattern, string Label)[] Signals);
-
-    private static readonly Rule[] Rules =
-    [
-        new("회의",
-            ["회의", "회의록", "미팅", "안건", "참석", "논의", "결정사항", "결정 사항", "스탠드업", "브리핑", "공유 사항", "보고회", "주간회의", "회고"],
-            [(MinutesHeader(), "회의록 형식")]),
-        new("할 일",
-            ["할 일", "할일", "todo", "to-do", "해야", "요청", "지시", "마감", "제출", "처리", "확인 부탁", "부탁", "완료", "체크리스트", "작성하기", "보내기"],
-            [(Checkbox(), "체크박스")]),
-        new("일정",
-            ["일정", "약속", "예약", "출장", "방문", "휴가", "오전", "오후", "내일", "모레", "다음 주", "다음주", "이번 주", "스케줄"],
-            [(DateText(), "날짜"), (TimeText(), "시각"), (Weekday(), "요일"), (DDay(), "D-day")]),
-        new("아이디어",
-            ["아이디어", "구상", "제안", "개선", "아이템", "브레인스토밍", "기획", "컨셉", "떠오른", "해 보면", "하면 어떨까", "좋을 듯", "좋겠다"],
-            []),
-    ];
-
-    /// <summary>A new category must lead the current one by this much before a live result replaces it.</summary>
-    public const int SwitchMargin = 2;
-
+    /// <param name="current">Labels already on the memo, primary first, so one added line does not make them flicker.</param>
     public static Classification Classify(string title, string body,
-        IReadOnlyDictionary<string, Dictionary<string, int>>? learned = null)
+        IReadOnlyDictionary<string, Dictionary<string, int>>? learned = null, IReadOnlyList<string>? current = null)
     {
-        var (scores, reasons) = Score(title, body, learned);
-        var ranked = scores.OrderByDescending(pair => pair.Value).ThenBy(pair => Order(pair.Key)).ToList();
-        if (ranked.Count == 0) return new Classification(Unsorted, ["단서 없음"], 0);
-        var (best, score) = ranked[0];
-        int second = ranked.Count > 1 ? ranked[1].Value : 0;
-        if (score < MinimumScore) return new Classification(Unsorted, ["단서 부족"], score);
-        if (score == second) return new Classification(Unsorted, [$"'{best}'와 '{ranked[1].Key}' 단서가 비슷함"], score);
-        return new Classification(best, TopReasons(reasons[best]), score);
+        var model = LabelModel.BuiltIn;
+        var (scores, clues) = model.Score(MemoFeatures.Extract(title, body));
+        if (learned is not null) AddLearned(title, body, learned, scores, clues);
+
+        var found = new List<(string Label, double Margin, int Index)>();
+        for (int k = 0; k < Categories.Count; k++)
+        {
+            double margin = scores[k] - model.Data.Thresholds[k];
+            if (margin >= (current?.Contains(Categories[k]) == true ? -StayMargin : 0)) found.Add((Categories[k], margin, k));
+        }
+        if (found.Count == 0) return new Classification([], ["단서 부족"]);
+        // What the title says weighs most in choosing the label that the badge shows.
+        var inTitle = model.Score(MemoFeatures.Extract(title, "")).Scores;
+        string primary = current?.FirstOrDefault(label => found.Any(item => item.Label == label)) ??
+            found.MaxBy(item => item.Margin + inTitle[item.Index]).Label;
+        var ordered = found.OrderBy(item => item.Label == primary ? 0 : 1).ThenBy(item => item.Index).ToList();
+        string Clues(int k) => string.Join(", ", clues.Where(pair => pair.Value[k] > 0).OrderByDescending(pair => pair.Value[k])
+            .ThenBy(pair => pair.Key, StringComparer.Ordinal).Take(3).Select(pair => pair.Key));
+        return new Classification(ordered.Select(item => item.Label).ToList(),
+            ordered.Count == 1 ? [Clues(ordered[0].Index)] : ordered.Select(item => $"{item.Label}: {Clues(item.Index)}").ToList());
     }
 
-    /// <summary>
-    /// Classifies a memo that is still being written. A memo keeps its current category unless
-    /// another one clearly leads, so one added line does not make the category flicker.
-    /// </summary>
-    public static Classification ClassifyLive(string title, string body, string current,
-        IReadOnlyDictionary<string, Dictionary<string, int>>? learned = null)
+    private static void AddLearned(string title, string body, IReadOnlyDictionary<string, Dictionary<string, int>> learned,
+        double[] scores, Dictionary<string, double[]> clues)
     {
-        var fresh = Classify(title, body, learned);
-        if (!Categories.Contains(current) || fresh.Category == current) return fresh;
-        var (scores, reasons) = Score(title, body, learned);
-        int held = scores.GetValueOrDefault(current);
-        if (held < MinimumScore) return fresh;
-        if (fresh.Category != Unsorted && fresh.Score - held >= SwitchMargin) return fresh;
-        return new Classification(current, TopReasons(reasons[current]), held);
-    }
-
-    private static List<string> TopReasons(List<(string Label, int Points)> reasons) =>
-        reasons.OrderByDescending(item => item.Points).Select(item => item.Label).Distinct().Take(3).ToList();
-
-    private static (Dictionary<string, int> Scores, Dictionary<string, List<(string Label, int Points)>> Reasons) Score(
-        string title, string body, IReadOnlyDictionary<string, Dictionary<string, int>>? learned)
-    {
-        var scores = new Dictionary<string, int>();
-        var reasons = new Dictionary<string, List<(string Label, int Points)>>();
-        void Add(string category, string label, int points)
+        var total = new double[scores.Length];
+        foreach (var (word, ruleWeights) in learned)
         {
-            if (points <= 0) return;
-            scores[category] = scores.GetValueOrDefault(category) + points;
-            if (!reasons.TryGetValue(category, out var list)) reasons[category] = list = [];
-            list.Add((label, points));
-        }
-
-        foreach (var rule in Rules)
-        {
-            foreach (string keyword in rule.Keywords)
-                Add(rule.Category, $"'{keyword}'", 2 * Count(title, keyword) + Count(body, keyword));
-            foreach (var (pattern, label) in rule.Signals)
-                if (pattern.IsMatch(title) || pattern.IsMatch(body)) Add(rule.Category, label, SignalScore);
-        }
-        if (learned is not null)
-            foreach (var (word, weights) in learned)
+            bool inTitle = title.Contains(word, StringComparison.OrdinalIgnoreCase);
+            if (!inTitle && !body.Contains(word, StringComparison.OrdinalIgnoreCase)) continue;
+            var points = new double[scores.Length];
+            for (int k = 0; k < points.Length; k++)
             {
-                bool inTitle = title.Contains(word, StringComparison.OrdinalIgnoreCase);
-                bool inBody = !inTitle && body.Contains(word, StringComparison.OrdinalIgnoreCase);
-                if (!inTitle && !inBody) continue;
-                foreach (var (category, weight) in weights)
-                    if (Categories.Contains(category)) Add(category, $"내 규칙 '{word}'", weight * (inTitle ? 3 : 1));
+                points[k] = ruleWeights.GetValueOrDefault(Categories[k]) * (inTitle ? LearnedTitleWeight : LearnedBodyWeight);
+                total[k] += points[k];
             }
-
-        return (scores, reasons);
+            // Shown ahead of the model's own clues.
+            clues[$"내 규칙 '{word}'"] = points.Select(value => value * 100).ToArray();
+        }
+        for (int k = 0; k < scores.Length; k++) scores[k] += Math.Clamp(total[k], -MaxLearned, MaxLearned);
     }
 
     public static int Order(string category)
@@ -112,26 +76,4 @@ public static partial class Classifier
             if (AllCategories[i] == category) return i;
         return int.MaxValue;
     }
-
-    private static int Count(string source, string word)
-    {
-        int count = 0;
-        for (int at = source.IndexOf(word, StringComparison.OrdinalIgnoreCase); at >= 0 && count < MaxCountPerKeyword;
-             at = source.IndexOf(word, at + word.Length, StringComparison.OrdinalIgnoreCase))
-            count++;
-        return count;
-    }
-
-    [GeneratedRegex(@"^\s*(참석자?|안건|결정|논의|회의\s?일시|회의\s?내용)\s*[:：]", RegexOptions.Multiline)]
-    private static partial Regex MinutesHeader();
-    [GeneratedRegex(@"^\s*([-*]\s*)?(\[[ xXvV]\]|☐|☑|✔|✅)", RegexOptions.Multiline)]
-    private static partial Regex Checkbox();
-    [GeneratedRegex(@"(?<!\d)(\d{1,2})[/.](\d{1,2})(?!\d)|\d{1,2}월\s?\d{1,2}일")]
-    private static partial Regex DateText();
-    [GeneratedRegex(@"(오전|오후)\s?\d{1,2}시|(?<!\d)\d{1,2}:\d{2}(?!\d)|(?<!\d)\d{1,2}시(\s?\d{1,2}분|\s?반)?")]
-    private static partial Regex TimeText();
-    [GeneratedRegex(@"[월화수목금토일]요일")]
-    private static partial Regex Weekday();
-    [GeneratedRegex(@"\bD-\d+\b", RegexOptions.IgnoreCase)]
-    private static partial Regex DDay();
 }

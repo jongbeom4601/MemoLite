@@ -54,7 +54,19 @@ public sealed partial class MainWindow
             meeting.Editor.Text += "\r\n[ ] 보고서 제출";
             await WaitForEditAsync(meeting);
             await KeepNowAsync();
-            Check(Memo(meeting).Category == "회의" && Toast.Visibility == Visibility.Collapsed, "One added todo line does not flip the category");
+            Check(Memo(meeting).AllLabels.SequenceEqual(["회의", "할 일"]) && ToastText.Text.StartsWith("회의 → 회의 · 할 일") &&
+                CategoryStatus.Text == "자동 분류됨 · 회의 · 할 일" && ((TextBlock)meeting.Badge.Child).Text == "회",
+                $"A todo line adds a second label and keeps the primary one ({ToastText.Text} / {CategoryStatus.Text})");
+            Navigate("할 일");
+            Root.UpdateLayout();
+            Check(rows.Count == 1 && MemoList.ContainerFromItem(rows[0]) is ListViewItem shared && Descendants<Microsoft.UI.Xaml.Shapes.Ellipse>(shared).Count() == 1,
+                "The memo is also listed under its second label, with a dot for it");
+            Navigate(AllFilter);
+            var labelMenu = new List<MenuFlyoutItemBase>();
+            FillCategoryMenu(labelMenu, Memo(meeting));
+            Check(labelMenu.OfType<ToggleMenuFlyoutItem>().Select(item => (item.Text, item.IsChecked)).SequenceEqual(
+                [("회의", true), ("할 일", true), ("일정", false), ("장애 대응", false)]), "The menu checks every label of the memo");
+            HideToast();
 
             var todo = NewDocument();
             todo.Editor.Text = "주간 회의\r\n안건: 정산";
@@ -67,12 +79,12 @@ public sealed partial class MainWindow
                 rows.Single(row => row.Id == todo.State.LibraryId).Fresh, $"A clear change is announced with its clues ({ToastText.Text})");
             await toastUndo!();
             Check(Memo(todo) is { Category: "회의", CategorySource: CategorySource.Manual }, "Undo restores the category and fixes it");
-            await SetCategoryAsync(todo.State.LibraryId!, "할 일");
+            await SetLabelsAsync(todo.State.LibraryId!, ["할 일", "일정"]);
             todo.Editor.Text += "\r\n회의 회의록 안건 참석 논의";
             await WaitForEditAsync(todo);
             await KeepNowAsync();
-            Check(Memo(todo) is { Category: "할 일", CategorySource: CategorySource.Manual } && CategoryStatus.Text == "직접 분류 · 할 일" &&
-                libraryData.Rules.ContainsKey("오늘"), "A chosen category is learned and never overridden");
+            Check(Memo(todo) is { Category: "할 일", CategorySource: CategorySource.Manual } && CategoryStatus.Text == "직접 분류 · 할 일 · 일정" &&
+                libraryData.Rules.ContainsKey("오늘"), $"Chosen labels are learned and never overridden ({CategoryStatus.Text})");
 
             Navigate("회의");
             Check(rows.Count == 1 && rows[0].Title == "주간 운영회의" && ListTitle.Text == "회의" && railButtons.ContainsKey("회의"), "The rail filters the list");
@@ -90,7 +102,7 @@ public sealed partial class MainWindow
             Check(!rows[0].Marked && rows[1].Marked, "Arrow keys move the selected result");
             SearchBox.Text = "#할일";
             RenderSidebar();
-            Check(rows.Count == 1, "#category search filters by category");
+            Check(rows.Count == 2, "#category search finds every memo with the label");
             SearchBox.Text = "";
             RenderSidebar();
             Check(!searchActive && rows.Count == 2, "Clearing search returns to the list");
@@ -228,6 +240,32 @@ public sealed partial class MainWindow
             confirmForTest = _ => ContentDialogResult.Primary;
             await PurgeMemoAsync(trashed);
             Check(libraryData.Memos.Any(memo => memo.Id == draftId && !memo.IsDeleted), "Deleting for good spares a memo another window restored");
+
+            confirmForTest = _ => throw new InvalidOperationException("Unexpected question");
+            var labeled = NewDocument();
+            labeled.Editor.Text = "주간 회의\r\n안건: 정산";
+            await WaitForEditAsync(labeled);
+            await KeepNowAsync();
+            var shown = Memo(labeled);
+            labeled.Editor.Text += "\r\n[ ] 보고서 제출";
+            await WaitForEditAsync(labeled);
+            await SetLabelAsync(shown.Id, "일정", true);
+            Check(shown.AllLabels.SequenceEqual(["회의"]) && Memo(labeled).AllLabels.SequenceEqual(["회의", "할 일", "일정"]),
+                $"Choosing a label keeps one that the pending edit just added ({LabelText(Memo(labeled).AllLabels)})");
+            var plain = NewDocument();
+            plain.Editor.Text = "ㅋㅋㅋㅋ ㅎㅎㅎㅎ";
+            await WaitForEditAsync(plain);
+            await KeepNowAsync();
+            MenuFlyoutItem Clear()
+            {
+                var items = new List<MenuFlyoutItemBase>();
+                FillCategoryMenu(items, Memo(plain));
+                return (MenuFlyoutItem)items[^1];
+            }
+            Check(Memo(plain).AllLabels.Count == 0 && Clear() is { IsEnabled: true, Text: "미분류로 고정" }, "An unlabeled memo offers to stay unlabeled");
+            await SetLabelsAsync(plain.State.LibraryId!, []);
+            Check(Memo(plain).CategorySource == CategorySource.Manual && !Clear().IsEnabled && CategoryStatus.Text == "직접 분류 · 미분류",
+                $"The unlabeled memo is fixed ({CategoryStatus.Text})");
 
             keepRetryDelay = TimeSpan.FromMilliseconds(200);
             string store = Path.Combine(libraryDirectory, MemoStore.FileName);

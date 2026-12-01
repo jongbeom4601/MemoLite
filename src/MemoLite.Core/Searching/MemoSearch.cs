@@ -38,7 +38,7 @@ public static class MemoSearch
     private static string? FindCategory(string name)
     {
         string wanted = name.Replace(" ", "");
-        return Classifier.AllCategories.FirstOrDefault(category => category.Replace(" ", "") == wanted);
+        return Classifier.AllCategories.Concat(Classifier.Retired).FirstOrDefault(category => category.Replace(" ", "") == wanted);
     }
 
     public static List<SearchHit> Search(IEnumerable<MemoRecord> memos, SearchQuery query)
@@ -46,7 +46,7 @@ public static class MemoSearch
         var hits = new List<SearchHit>();
         foreach (var memo in memos)
         {
-            if (memo.IsDeleted || (query.Category is { } category && memo.Category != category)) continue;
+            if (memo.IsDeleted || (query.Category is { } category && !memo.Has(category))) continue;
             if (query.Terms.Length == 0)
             {
                 string preview = Preview(memo.Title, memo.Body);

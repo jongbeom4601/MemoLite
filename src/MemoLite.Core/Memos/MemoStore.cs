@@ -141,7 +141,7 @@ public static class MemoStore
         if (library is null || library.Version != MemoLibraryData.CurrentVersion || library.Memos is null || library.Rules is null ||
             library.Memos.Any(memo => memo is null || string.IsNullOrWhiteSpace(memo.Id) || memo.Title is null ||
                 memo.Body is null || string.IsNullOrWhiteSpace(memo.Category) || memo.Reason is null ||
-                !Enum.IsDefined(memo.CategorySource) ||
+                !Enum.IsDefined(memo.CategorySource) || memo.Labels?.Any(string.IsNullOrWhiteSpace) == true ||
                 (memo.SourcePath is not null && !Path.IsPathFullyQualified(memo.SourcePath))) ||
             library.Rules.Values.Any(weights => weights is null))
             throw Damaged(null);

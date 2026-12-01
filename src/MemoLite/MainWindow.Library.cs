@@ -142,7 +142,7 @@ public sealed partial class MainWindow
     private async Task KeepNowAsync(IEnumerable<EditorDocument>? only = null)
     {
         if (!libraryReady) return;
-        List<CategoryChange> changes;
+        List<LabelChange> changes;
         // Drafts are captured inside the gate: an earlier save may just have given a tab its memo id.
         await libraryGate.WaitAsync();
         try
@@ -181,17 +181,20 @@ public sealed partial class MainWindow
             return;
         }
         finally { keepRunning = false; libraryGate.Release(); UpdateMemoStatus(); }
-        // The first category only fills the tab badge; a later change is announced with undo.
-        if (changes.LastOrDefault(change => change.From != Classifier.Unsorted) is { } moved) AnnounceChange(moved);
+        // The first labels only fill the tab badge; a later change is announced with undo.
+        if (changes.LastOrDefault(change => change.From.Count > 0) is { } moved) AnnounceChange(moved);
         RefreshMemoViews();
     }
 
-    private void AnnounceChange(CategoryChange change)
+    /// <summary>"회의 · 할 일", or 미분류 for a memo without labels.</summary>
+    private static string LabelText(IReadOnlyList<string> labels) => labels.Count > 0 ? string.Join(" · ", labels) : Classifier.Unsorted;
+
+    private void AnnounceChange(LabelChange change)
     {
         freshMemoId = change.Id;
-        string reason = change.Reason.Count > 0 ? $" · 근거: {string.Join(", ", change.Reason)}" : "";
-        ShowToast($"{change.From} → {change.To}(으)로 분류했어요{reason}", change.To,
-            () => SetCategoryAsync(change.Id, change.From));
+        string reason = change.To.Count > 0 ? $" · 근거: {string.Join(" / ", change.Reason)}" : "";
+        ShowToast($"{LabelText(change.From)} → {LabelText(change.To)}(으)로 분류했어요{reason}", change.To.FirstOrDefault() ?? Classifier.Unsorted,
+            () => SetLabelsAsync(change.Id, change.From, keepOrder: true));
     }
 
     /// <summary>Redraws everything that shows memos: list, rail, tab badges, and the status bar.</summary>
@@ -214,28 +217,42 @@ public sealed partial class MainWindow
     // ── Categories ──────────────────────────────────────────────────────
 
     /// <summary>The user's choice: fixed against automatic classification, and its title words are learned.</summary>
-    private async Task SetCategoryAsync(string memoId, string category)
+    private Task SetLabelsAsync(string memoId, IReadOnlyList<string> labels, bool keepOrder = false) =>
+        ChooseLabelsAsync(memoId, data => Organizer.SetLabels(data, memoId, labels, DateTime.UtcNow, keepOrder));
+
+    /// <summary>Changes only this label, on the newest record, so labels changed meanwhile elsewhere are kept.</summary>
+    private Task SetLabelAsync(string memoId, string label, bool on) =>
+        ChooseLabelsAsync(memoId, data => Organizer.SetLabel(data, memoId, label, on, DateTime.UtcNow));
+
+    private async Task ChooseLabelsAsync(string memoId, Func<MemoLibraryData, bool> choose)
     {
         await KeepNowAsync();
-        if (await LibraryUpdateAsync(data => Organizer.SetCategory(data, memoId, category, DateTime.UtcNow)))
-            ShowToast($"{category}(으)로 고정했어요. 제목 단어를 다음 분류에 반영해요.", category);
+        if (await LibraryUpdateAsync(choose) && FindMemo(memoId) is { } memo)
+            ShowToast($"{LabelText(memo.AllLabels)}(으)로 고정했어요. 제목 단어를 다음 분류에 반영해요.", memo.Category);
         RefreshMemoViews();
     }
 
     private void FillCategoryMenu(IList<MenuFlyoutItemBase> items, MemoRecord? memo)
     {
         items.Clear();
-        foreach (string category in Classifier.AllCategories)
+        foreach (string category in Classifier.Categories.Concat(Classifier.Retired.Where(label => memo?.Has(label) == true)))
         {
-            var item = new RadioMenuFlyoutItem
+            var item = new ToggleMenuFlyoutItem
             {
-                Text = category, GroupName = "category", IsChecked = memo?.Category == category, IsEnabled = memo is not null,
+                Text = category, IsChecked = memo?.Has(category) == true, IsEnabled = memo is not null,
                 Icon = new FontIcon { Glyph = CategoryLetter(category), FontFamily = new("Malgun Gothic"), FontSize = 13,
                     FontWeight = Microsoft.UI.Text.FontWeights.Bold, Foreground = CategoryBrush(category) }
             };
-            if (memo is not null) item.Click += async (_, _) => await RunAsync(() => SetCategoryAsync(memo.Id, category));
+            // What the user saw checked decides the request, not what the label has become since.
+            bool on = !item.IsChecked;
+            if (memo is not null) item.Click += async (_, _) => await RunAsync(() => SetLabelAsync(memo.Id, category, on));
             items.Add(item);
         }
+        items.Add(new MenuFlyoutSeparator());
+        // An unlabeled memo can be fixed as it is, so that it is not labeled later.
+        var clear = MenuItem(memo?.AllLabels.Count == 0 ? "미분류로 고정" : "모두 떼기 (미분류)", "", () => memo is null ? Task.CompletedTask : SetLabelsAsync(memo.Id, []));
+        clear.IsEnabled = memo is not null && (memo.AllLabels.Count > 0 || memo.CategorySource != CategorySource.Manual);
+        items.Add(clear);
     }
 
     private MemoRecord? MemoOf(EditorDocument doc) => doc.State.LibraryId is { } id ? FindMemo(id) : null;
@@ -250,8 +267,8 @@ public sealed partial class MainWindow
         var lines = new List<string> { title };
         if (memo is { OrganizedUtc: not null })
         {
-            lines.Add($"{memo.Category} · {SourceLabel(memo)}");
-            if (memo.CategorySource != CategorySource.Manual && memo.Reason.Count > 0) lines.Add("근거: " + string.Join(", ", memo.Reason));
+            lines.Add($"{LabelText(memo.AllLabels)} · {SourceLabel(memo)}");
+            if (memo.CategorySource != CategorySource.Manual && memo.Reason.Count > 0) lines.Add("근거: " + string.Join("\n", memo.Reason));
         }
         if (doc.State.Path is { } path) lines.Add(path);
         if (doc.Preview) lines.Add("미리보기 · 두 번 누르거나 고치면 고정돼요");
@@ -429,7 +446,7 @@ public sealed partial class MainWindow
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.Children.Add(new TextBlock
             {
-                Text = $"'{word}' → " + string.Join(", ", weights.OrderByDescending(pair => pair.Value).Select(pair => $"{pair.Key} ×{pair.Value}")),
+                Text = $"'{word}' → " + string.Join(", ", weights.OrderByDescending(pair => pair.Value).Select(pair => pair.Value < 0 ? $"{pair.Key} 아님 ×{-pair.Value}" : $"{pair.Key} ×{pair.Value}")),
                 VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap
             });
             var remove = new Button { Content = "지우기", Padding = new Thickness(8, 2, 8, 2) };

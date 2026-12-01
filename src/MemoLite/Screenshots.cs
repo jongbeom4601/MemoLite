@@ -25,7 +25,7 @@ public sealed partial class MainWindow
             [
                 (10, "분기 회고\n잘한 점: 장애 대응 시간 단축"), (9, "휴가 계획\n12/23 ~ 12/27 연차 사용"),
                 (6, "서버 접속 정보\n운영 서버는 VPN 연결 후 접속"), (6, "팀장님 지시사항\n[ ] 월말까지 거래처 정산 자료 정리해서 제출"),
-                (5, "업무 개선 제안\n결재 단계를 줄이면 좋을 듯"), (2, "배포 회고 미팅\n참석: 개발팀\n롤백 원인: 배포 전 점검 항목 누락"),
+                (5, "결제 API 장애\n502 응답 급증. 이전 버전으로 롤백 후 정상화 확인"), (2, "배포 회고 미팅\n참석: 개발팀\n롤백 원인: 배포 전 점검 항목 누락"),
                 (2, "보고서 제출\n금요일까지 품질 보고서 제출"), (1, "고객사 미팅 정리\n요구사항: 대시보드에 월별 통계 추가"),
                 (1, "오늘 할 일\n[ ] 주간 보고서 작성하기\n[ ] 배포 체크리스트 업데이트"), (0, "거래처 방문 일정\n11/30 월요일 14:00 판교 사옥"),
                 (0, "주간 운영회의\n참석: 김 팀장, 이 대리, 박 사원\n안건: 배포 일정 점검, 장애 대응 회고\n결정: 다음 배포는 목요일 오전\n[ ] 금요일까지 장애 보고서 제출"),
@@ -50,7 +50,7 @@ public sealed partial class MainWindow
             await OpenMemoAsync(Find("오늘 할 일"));
             await ShootAsync(folder, "3-collapsed");
             await SetSidebarAsync(false);
-            AnnounceChange(new CategoryChange(Find("오늘 할 일").Id, "오늘 할 일", "회의", "할 일", ["체크박스", "'할 일'"]));
+            AnnounceChange(new LabelChange(Find("오늘 할 일").Id, "오늘 할 일", ["회의"], ["할 일"], ["체크박스, '할 일'"]));
             RefreshMemoViews();
             await ShootAsync(folder, "4-category");
             HideToast();

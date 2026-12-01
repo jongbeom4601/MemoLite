@@ -31,7 +31,7 @@ public sealed partial class MainWindow
     private static readonly CultureInfo Korean = new("ko-KR");
 
     /// <summary>One visible list line. Equal rows are left alone, so the list never jumps while typing.</summary>
-    private sealed record MemoRow(string Id, string Title, string Meta, string Category, string? Snippet, string Terms,
+    private sealed record MemoRow(string Id, string Title, string Meta, string Labels, string? Snippet, string Terms,
         bool Current, bool Marked, bool Fresh, bool Deleted);
 
     private readonly ObservableCollection<MemoRow> rows = [];
@@ -57,7 +57,8 @@ public sealed partial class MainWindow
         ["회의"] = ("회", Color.FromArgb(255, 0x1D, 0x4E, 0xD8)),
         ["할 일"] = ("할", Color.FromArgb(255, 0xB4, 0x53, 0x09)),
         ["일정"] = ("일", Color.FromArgb(255, 0x04, 0x78, 0x57)),
-        ["아이디어"] = ("아", Color.FromArgb(255, 0x6D, 0x28, 0xD9)),
+        ["장애 대응"] = ("장", Color.FromArgb(255, 0x6D, 0x28, 0xD9)),
+        ["아이디어"] = ("아", Color.FromArgb(255, 0x0E, 0x74, 0x90)),
         [Classifier.Unsorted] = ("?", Color.FromArgb(255, 0x4B, 0x55, 0x63)),
     };
 
@@ -181,10 +182,13 @@ public sealed partial class MainWindow
     private void RenderRail(List<MemoRecord> memos)
     {
         var active = memos.Where(memo => !memo.IsDeleted).ToList();
-        string[] top = [AllFilter, CalendarFilter, .. Classifier.AllCategories];
+        // A label of an earlier version keeps its place while memos still carry it.
+        string[] retired = [.. Classifier.Retired.Where(label => active.Any(memo => memo.Has(label)))];
+        if (Classifier.Retired.Contains(navFilter) && !retired.Contains(navFilter)) navFilter = AllFilter;
+        string[] top = [AllFilter, CalendarFilter, .. Classifier.Categories, .. retired, Classifier.Unsorted];
         int Count(string filter) => filter == AllFilter ? active.Count : filter == TrashFilter ? memos.Count - active.Count
-            : active.Count(memo => memo.Category == filter);
-        string state = $"{navFilter}|{sidebarCollapsed}";
+            : active.Count(memo => memo.Has(filter));
+        string state = $"{navFilter}|{sidebarCollapsed}|{string.Join(',', retired)}";
         if (state != railState)
         {
             railState = state;
@@ -282,13 +286,13 @@ public sealed partial class MainWindow
     }
 
     private MemoRow Row(MemoRecord memo, string meta, string? snippet = null, string terms = "", bool marked = false) =>
-        new(memo.Id, memo.Title, meta, memo.Category, snippet, terms,
+        new(memo.Id, memo.Title, meta, LabelText(memo.AllLabels), snippet, terms,
             !memo.IsDeleted && Active?.State.LibraryId == memo.Id, marked, memo.Id == freshMemoId, memo.IsDeleted);
 
     private void RenderList(List<MemoRecord> memos)
     {
         bool trash = navFilter == TrashFilter;
-        var shown = memos.Where(memo => trash ? memo.IsDeleted : !memo.IsDeleted && (navFilter == AllFilter || memo.Category == navFilter))
+        var shown = memos.Where(memo => trash ? memo.IsDeleted : !memo.IsDeleted && (navFilter == AllFilter || memo.Has(navFilter)))
             .OrderByDescending(memo => trash ? memo.DeletedUtc : memo.UpdatedUtc).ToList();
         ListTitle.Text = navFilter == AllFilter ? "전체 메모" : navFilter;
         ListSummary.Text = shown.Count == 0 ? "" : $"{shown.Count:N0}개 · {(trash ? "최근 삭제순" : "최근 수정순")}";
@@ -306,7 +310,7 @@ public sealed partial class MainWindow
 
     private void RenderSearch(List<MemoRecord> memos)
     {
-        string? scope = Classifier.AllCategories.Contains(navFilter) ? navFilter : null;
+        string? scope = Classifier.AllCategories.Contains(navFilter) || Classifier.Retired.Contains(navFilter) ? navFilter : null;
         var query = MemoSearch.Parse(SearchBox.Text, scope);
         var hits = MemoSearch.Search(memos, query);
         searchTerms = query.Terms;
@@ -364,8 +368,8 @@ public sealed partial class MainWindow
         args.Handled = true;
         if (args.InRecycleQueue || args.Item is not MemoRow row || args.ItemContainer.ContentTemplateRoot is not Grid root) return;
         BuildRow(root, row);
-        AutomationProperties.SetName(args.ItemContainer, $"{row.Title}, {(row.Deleted ? "휴지통" : row.Category)}, {row.Meta}{(row.Current ? ", 열려 있음" : "")}");
-        ToolTipService.SetToolTip(args.ItemContainer, row.Title);
+        AutomationProperties.SetName(args.ItemContainer, $"{row.Title}, {(row.Deleted ? "휴지통" : row.Labels)}, {row.Meta}{(row.Current ? ", 열려 있음" : "")}");
+        ToolTipService.SetToolTip(args.ItemContainer, $"{row.Title}\n{row.Labels}");
     }
 
     private static void BuildRow(Grid root, MemoRow row)
@@ -375,14 +379,21 @@ public sealed partial class MainWindow
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        line.Children.Add(CategoryBadge(row.Category, 18));
+        string[] labels = row.Labels.Split(" · ");
+        line.Children.Add(CategoryBadge(labels[0], 18));
         string[] terms = row.Terms.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         var title = HighlightedText(row.Title, terms, 12.5);
         Grid.SetColumn(title, 1);
         line.Children.Add(title);
         var meta = new TextBlock { Text = row.Meta, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Foreground = ThemeBrush("ShellSecondaryTextBrush") };
-        Grid.SetColumn(meta, 2);
-        line.Children.Add(meta);
+        // The badge shows the primary label; a dot stands for each other one.
+        var tail = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        foreach (string label in labels.Skip(1))
+            tail.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = CategoryBrush(label), VerticalAlignment = VerticalAlignment.Center });
+        if (labels.Length > 1) meta.Margin = new Thickness(4, 0, 0, 0);
+        tail.Children.Add(meta);
+        Grid.SetColumn(tail, 2);
+        line.Children.Add(tail);
 
         var content = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         content.Children.Add(line);
@@ -646,8 +657,8 @@ public sealed partial class MainWindow
         CategoryStatusHost.Visibility = blank ? Visibility.Collapsed : Visibility.Visible;
         bool sorted = memo is { OrganizedUtc: not null };
         CategoryMark.Fill = sorted ? CategoryBrush(memo!.Category) : ThemeBrush("ShellTodayBrush");
-        CategoryStatus.Text = !sorted || (memo!.Category == Classifier.Unsorted && memo.CategorySource != CategorySource.Manual) ? "분류 전 · 단서를 기다리는 중"
-            : memo.CategorySource == CategorySource.Manual ? $"직접 분류 · {memo.Category}" : $"자동 분류됨 · {memo.Category}";
+        CategoryStatus.Text = !sorted || (memo!.AllLabels.Count == 0 && memo.CategorySource != CategorySource.Manual) ? "분류 전 · 단서를 기다리는 중"
+            : (memo.CategorySource == CategorySource.Manual ? "직접 분류 · " : "자동 분류됨 · ") + LabelText(memo.AllLabels);
     }
 
     private static string SavedText(DateTime local) =>
