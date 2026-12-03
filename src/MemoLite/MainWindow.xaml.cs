@@ -185,6 +185,8 @@ public sealed partial class MainWindow : Window
             accelerator.Invoked += async (_, e) => { e.Handled = true; await RunAsync(action); };
             Root.KeyboardAccelerators.Add(accelerator);
         }
+        // Otherwise WinUI shows the first shortcut, "Ctrl+N", as a tooltip wherever the pointer rests in the window.
+        Root.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         const VirtualKeyModifiers ctrl = VirtualKeyModifiers.Control;
         Bind(VirtualKey.N, ctrl, () => { NewDocument(); return Task.CompletedTask; });
         Bind(VirtualKey.O, ctrl, OpenDialogAsync);

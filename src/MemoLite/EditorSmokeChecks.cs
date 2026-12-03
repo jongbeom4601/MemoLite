@@ -50,6 +50,9 @@ public sealed partial class MainWindow
             Check(first.State.IsDirty && first.State.Text.EndsWith(" 수정"), "Native redo");
             first.Editor.Undo();
             await WaitForEditorUpdateAsync(first);
+            Check(Root.KeyboardAccelerators.Count > 0 && Descendants<UIElement>(Root).Prepend(Root).All(element => element.KeyboardAccelerators.Count == 0 ||
+                element.KeyboardAcceleratorPlacementMode == Microsoft.UI.Xaml.Input.KeyboardAcceleratorPlacementMode.Hidden),
+                "Window shortcuts show no tooltip over the memo");
             var second = NewDocument();
             Check(second.Editor.Text == "" && !second.State.IsDirty && first.Editor.Text.Length > 0, "Independent tabs");
             var third = NewDocument();
